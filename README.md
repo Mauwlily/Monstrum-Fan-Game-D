@@ -75,12 +75,18 @@ The 3D series:
 -> Decks (other than Deck 3) have ceilings in First-Person mode
 -> Even though internal logic is 2D, we can force objects to only be clickable if three.js determines them to be, meaning we get a verticality enhancements for these interactions
 
+0.3.3
+-> Interaction aura added back to top-down mode
+-> Render layer issues fixed in first-person mode
+-> Mouse capturing improved in first-person mode
+-> Glowstick is now holdable after it is activated, making it actually useful
+
 Brutey-balls get more brainz (details are rough for now):
 0.4.0 -> Search overhaul
 0.4.1 -> Chase overhaul
 0.4.2 -> Stalk/Investigate overhaul
 
-0.5 -> Eventually
-0.6 -> Eventually
-
-
+0.5 and beyond (no particular order)
+-> Major graphics improvement + Environmental details
+-> Player loadouts (stuff with pros and cons. Like choosing between a standard and a hand crank flashlight. one requires battery pick ups, the other is "unlimited" but noisy during charging). No unlock system for these, you can choose any before you start a round, this is not a RPG after-all.
+-> Escape route + Escape sequence overhaul
