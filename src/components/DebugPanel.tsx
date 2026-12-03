@@ -60,6 +60,7 @@ interface DebugPanelProps {
   onFocusDoor: () => void;
   onFocusStair: (dir: 'UP' | 'DOWN') => void;
   onToggleNearestDoor: () => void;
+  onTeleportRandom: () => void;
   onCaptureScreenshot: () => void;
   onRefreshProbes: () => void;
 }
@@ -84,6 +85,7 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
   onFocusDoor,
   onFocusStair,
   onToggleNearestDoor,
+  onTeleportRandom,
   onCaptureScreenshot,
   onRefreshProbes,
 }) => {
@@ -410,6 +412,14 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
               className="rounded border border-slate-800 bg-slate-900/70 px-2 py-1 text-[10px] font-medium text-amber-300 hover:border-amber-500/60 cursor-pointer"
             >
               Next Stair ↑
+            </button>
+            <button
+              type="button"
+              onClick={onTeleportRandom}
+              title="Teleport player to a random walkable spot on the ship (respects D1/D2/D3 override)"
+              className="col-span-2 rounded border border-emerald-500/50 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:border-emerald-400/70 hover:bg-emerald-500/20 cursor-pointer"
+            >
+              Random Spot (Teleport)
             </button>
           </div>
         </section>

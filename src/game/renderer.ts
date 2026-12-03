@@ -23,32 +23,42 @@ import {
   SpriteEntry,
 } from './threeAssets';
 import {
+  collectShipLights,
+  isMapTileExterior,
+  OcclusionGridBuffer,
+  ShipLightPacker,
+} from './threeLightingField';
+import {
   BloomBlurMaterialBundle,
   BloomExtractMaterialBundle,
-  CompositeMaterialBundle,
-  createBakedLightmapQuadMaterial,
-  createBatchedRadialFanMaterial,
   createBloomBlurMaterial,
   createBloomExtractMaterial,
-  createDarknessCompositeMaterial,
   createOceanMaterial,
   createScreenBlitMaterial,
+  createShadedCharacterMaterial,
+  createShipLightingUniforms,
+  createShipSkyDomeMaterial,
+  createShipWorldMaterial,
   createSrgbReadbackBlitMaterial,
   createStairPortalMaterial,
   createThinRingBatchMaterial,
   createVignetteAndDangerMaterial,
+  createWorldSpriteBatchMaterial,
   OceanMaterialBundle,
   ScreenBlitMaterialBundle,
+  ShadedCharacterMaterialBundle,
+  ShipLightingUniforms,
+  ShipWorldMaterialBundle,
   StairPortalMaterialBundle,
   VignetteDangerMaterialBundle,
 } from './threeTsl';
-import { EXTERIOR_DECK3_ROOMS, ShipStructure3D } from './threeStructure';
+import { Grid3DOcclusionHit, traceGrid3DOcclusion } from './raycastGrid3d';
+import { ShipStructure3D } from './threeStructure';
 import { ShipCharacters3D } from './threeCharacters';
 import { ShipObjects3D } from './threeObjects';
 import { ShipEscapes3D } from './threeEscapes';
 import {
   DebugRenderMode,
-  DOOR_HEIGHT_PX,
   getDeckLabel,
   getViewportResolutionScale,
   RaycastDebugInfo,
@@ -61,68 +71,20 @@ import {
   WALL_HEIGHT_RATIO,
 } from './types';
 import {
-  buildVisibilityFanBuffers,
   computeVisibilityPolygon,
-  FanCurtainOptions,
-  FanMeshData,
   getLocalOccluders,
   getSensesProfile,
   hasLineOfSight,
   hasLineOfSightToEntity,
-  LightPolygonCache,
   VisibilityVertex,
 } from './visibility';
 
 const CAMERA_FOV_DEG = DEFAULT_CAMERA_FOV_DEG;
 
-interface RayLightPoly {
-  cacheKey?: string;
-  deck: ShipDeck;
-  x: number;
-  y: number;
-  range: number;
-  intensity: number;
-  sputterAmount: number;
-  fan: FanMeshData;
-  warmFan: FanMeshData;
-  poly: VisibilityVertex[];
-}
-
-interface BruteBeamData {
-  ox: number;
-  oy: number;
-  angle: number;
-  range: number;
-  intensity: number;
-  isChasing: boolean;
-  fan: FanMeshData;
-  warmFan: FanMeshData;
-  poly: VisibilityVertex[];
-}
-
-interface StairGlowData {
-  x: number;
-  y: number;
-  range: number;
-  intensity: number;
-  fan: FanMeshData;
-  warmFan: FanMeshData;
-  poly: VisibilityVertex[];
-}
-
-interface DoorPeekBeamData {
-  ox: number;
-  oy: number;
-  range: number;
-  isLitSide: boolean;
-  fan: FanMeshData;
-  warmFan: FanMeshData;
-  poly: VisibilityVertex[];
-}
-
 interface SpriteSlot {
-  mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-  mat: THREE.MeshBasicMaterial;
+  mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.Material>;
+  basicMat: THREE.MeshBasicMaterial | null;
+  worldBundles: Map<THREE.Texture, ShipWorldMaterialBundle> | null;
 }
 
 class SpritePool {
@@ -135,7 +97,8 @@ class SpritePool {
     private defaultRenderOrder: number,
     initialCapacity = 16,
     private depthTest = false,
-    private zLayering = false
+    private zLayering = false,
+    private shipUniforms: ShipLightingUniforms | null = null
   ) {
     for (let i = 0; i < initialCapacity; i++) {
       this.allocateSlot();
@@ -143,6 +106,27 @@ class SpritePool {
   }
 
   private allocateSlot(): SpriteSlot {
+    if (this.shipUniforms) {
+      const dummyMat = new THREE.MeshBasicMaterial({
+        visible: false,
+        transparent: true,
+        depthWrite: false,
+        depthTest: this.depthTest,
+      });
+      const mesh = new THREE.Mesh<THREE.PlaneGeometry, THREE.Material>(this.unitQuad, dummyMat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      mesh.renderOrder = this.defaultRenderOrder;
+      this.scene.add(mesh);
+      const slot: SpriteSlot = {
+        mesh,
+        basicMat: dummyMat,
+        worldBundles: new Map(),
+      };
+      this.slots.push(slot);
+      return slot;
+    }
+
     const mat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
@@ -151,12 +135,12 @@ class SpritePool {
       depthTest: this.depthTest,
       side: THREE.DoubleSide,
     });
-    const mesh = new THREE.Mesh(this.unitQuad, mat);
+    const mesh = new THREE.Mesh<THREE.PlaneGeometry, THREE.Material>(this.unitQuad, mat);
     mesh.visible = false;
     mesh.frustumCulled = false;
     mesh.renderOrder = this.defaultRenderOrder;
     this.scene.add(mesh);
-    const slot: SpriteSlot = { mesh, mat };
+    const slot: SpriteSlot = { mesh, basicMat: mat, worldBundles: null };
     this.slots.push(slot);
     return slot;
   }
@@ -187,12 +171,41 @@ class SpritePool {
     const sx = (options?.scaleX ?? 1) * entry.w;
     const sy = (options?.scaleY ?? 1) * entry.h;
     const ro = options?.renderOrder ?? this.defaultRenderOrder;
-    if (slot.mat.map !== entry.texture) {
-      slot.mat.map = entry.texture;
-      slot.mat.needsUpdate = true;
+    const tint = options?.tint ?? 0xffffff;
+    const opacity = options?.opacity ?? 1;
+
+    if (this.shipUniforms && slot.worldBundles) {
+      let bundle = slot.worldBundles.get(entry.texture);
+      if (!bundle) {
+        bundle = createShipWorldMaterial(this.shipUniforms, {
+          map: entry.texture,
+          unlit: true,
+          emissiveColor: tint,
+          emissiveStrength: 0.72,
+          transparent: true,
+          opacity,
+          depthWrite: false,
+          depthTest: this.depthTest,
+          side: THREE.DoubleSide,
+        });
+        slot.worldBundles.set(entry.texture, bundle);
+      }
+      bundle.uTint.value.setHex(tint);
+      bundle.uEmissive.value.setHex(tint);
+      bundle.uEmissiveStrength.value = 0.72;
+      bundle.uOpacity.value = opacity;
+      if (slot.mesh.material !== bundle.material) {
+        slot.mesh.material = bundle.material;
+      }
+    } else if (slot.basicMat) {
+      if (slot.basicMat.map !== entry.texture) {
+        slot.basicMat.map = entry.texture;
+        slot.basicMat.needsUpdate = true;
+      }
+      slot.basicMat.color.setHex(tint);
+      slot.basicMat.opacity = opacity;
     }
-    slot.mat.color.setHex(options?.tint ?? 0xffffff);
-    slot.mat.opacity = options?.opacity ?? 1;
+
     const zPos =
       options?.z !== undefined ? options.z : this.zLayering ? 0.14 + ro * 0.08 : 0;
     slot.mesh.position.set(wx, -wy, zPos);
@@ -215,351 +228,55 @@ class SpritePool {
   public dispose(): void {
     for (const s of this.slots) {
       this.scene.remove(s.mesh);
-      s.mat.dispose();
+      s.basicMat?.dispose();
+      if (s.worldBundles) {
+        for (const b of s.worldBundles.values()) {
+          b.material.dispose();
+        }
+        s.worldBundles.clear();
+      }
     }
     this.slots = [];
   }
 }
 
-class FanBatch {
-  private geom: THREE.BufferGeometry;
-  private mat: THREE.MeshBasicNodeMaterial;
-  private mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicNodeMaterial>;
-  private posAttr: THREE.BufferAttribute;
-  private radialAttr: THREE.BufferAttribute;
-  private paramsAttr: THREE.BufferAttribute;
-  private coneAttr: THREE.BufferAttribute;
-  private col0Attr: THREE.BufferAttribute;
-  private col1Attr: THREE.BufferAttribute;
-  private col2Attr: THREE.BufferAttribute;
-  private posArr: Float32Array;
-  private radialArr: Float32Array;
-  private paramsArr: Float32Array;
-  private coneArr: Float32Array;
-  private col0Arr: Float32Array;
-  private col1Arr: Float32Array;
-  private col2Arr: Float32Array;
-  private vertexCursor = 0;
-  private maxVerts: number;
-  private frameHash1 = 2166136261;
-  private frameHash2 = 0x9e3779b9;
-  private lastUploadedCount = -1;
-  private lastHash1 = 0;
-  private lastHash2 = 0;
-  private c0 = new THREE.Color();
-  private c1 = new THREE.Color();
-  private c2 = new THREE.Color();
-
-  constructor(
-    private parent: THREE.Object3D,
-    renderOrder: number,
-    initialVerts = 2048,
-    depthTest = false
-  ) {
-    this.maxVerts = initialVerts;
-    this.posArr = new Float32Array(initialVerts * 3);
-    this.radialArr = new Float32Array(initialVerts * 2);
-    this.paramsArr = new Float32Array(initialVerts * 3);
-    this.coneArr = new Float32Array(initialVerts * 4);
-    this.col0Arr = new Float32Array(initialVerts * 4);
-    this.col1Arr = new Float32Array(initialVerts * 4);
-    this.col2Arr = new Float32Array(initialVerts * 4);
-
-    this.posAttr = new THREE.BufferAttribute(this.posArr, 3).setUsage(THREE.DynamicDrawUsage);
-    this.radialAttr = new THREE.BufferAttribute(this.radialArr, 2).setUsage(THREE.DynamicDrawUsage);
-    this.paramsAttr = new THREE.BufferAttribute(this.paramsArr, 3).setUsage(THREE.DynamicDrawUsage);
-    this.coneAttr = new THREE.BufferAttribute(this.coneArr, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col0Attr = new THREE.BufferAttribute(this.col0Arr, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col1Attr = new THREE.BufferAttribute(this.col1Arr, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col2Attr = new THREE.BufferAttribute(this.col2Arr, 4).setUsage(THREE.DynamicDrawUsage);
-
-    this.geom = new THREE.BufferGeometry();
-    this.geom.setAttribute('position', this.posAttr);
-    this.geom.setAttribute('aRadialOffset', this.radialAttr);
-    this.geom.setAttribute('aFanParams', this.paramsAttr);
-    this.geom.setAttribute('aConeParams', this.coneAttr);
-    this.geom.setAttribute('aColor0', this.col0Attr);
-    this.geom.setAttribute('aColor1', this.col1Attr);
-    this.geom.setAttribute('aColor2', this.col2Attr);
-    this.geom.setDrawRange(0, 0);
-
-    this.mat = createBatchedRadialFanMaterial(depthTest);
-    this.mesh = new THREE.Mesh(this.geom, this.mat);
-    this.mesh.visible = false;
-    this.mesh.frustumCulled = false;
-    this.mesh.renderOrder = renderOrder;
-    parent.add(this.mesh);
-  }
-
-  public beginFrame(): void {
-    this.vertexCursor = 0;
-    this.frameHash1 = 2166136261;
-    this.frameHash2 = 0x9e3779b9;
-  }
-
-  public setVisible(vis: boolean): void {
-    this.mesh.visible = vis && this.lastUploadedCount > 0;
-  }
-
-  public clear(): void {
-    this.vertexCursor = 0;
-    this.lastUploadedCount = 0;
-    this.geom.setDrawRange(0, 0);
-    this.mesh.visible = false;
-  }
-
-  private ensureCapacity(addVerts: number): void {
-    const needed = this.vertexCursor + addVerts;
-    if (needed <= this.maxVerts) return;
-    const nextMax = Math.max(this.maxVerts * 2, needed + 1024);
-
-    const nextPos = new Float32Array(nextMax * 3);
-    const nextRadial = new Float32Array(nextMax * 2);
-    const nextParams = new Float32Array(nextMax * 3);
-    const nextCone = new Float32Array(nextMax * 4);
-    const nextCol0 = new Float32Array(nextMax * 4);
-    const nextCol1 = new Float32Array(nextMax * 4);
-    const nextCol2 = new Float32Array(nextMax * 4);
-
-    if (this.vertexCursor > 0) {
-      nextPos.set(this.posArr.subarray(0, this.vertexCursor * 3));
-      nextRadial.set(this.radialArr.subarray(0, this.vertexCursor * 2));
-      nextParams.set(this.paramsArr.subarray(0, this.vertexCursor * 3));
-      nextCone.set(this.coneArr.subarray(0, this.vertexCursor * 4));
-      nextCol0.set(this.col0Arr.subarray(0, this.vertexCursor * 4));
-      nextCol1.set(this.col1Arr.subarray(0, this.vertexCursor * 4));
-      nextCol2.set(this.col2Arr.subarray(0, this.vertexCursor * 4));
-    }
-
-    this.posArr = nextPos;
-    this.radialArr = nextRadial;
-    this.paramsArr = nextParams;
-    this.coneArr = nextCone;
-    this.col0Arr = nextCol0;
-    this.col1Arr = nextCol1;
-    this.col2Arr = nextCol2;
-
-    this.posAttr = new THREE.BufferAttribute(nextPos, 3).setUsage(THREE.DynamicDrawUsage);
-    this.radialAttr = new THREE.BufferAttribute(nextRadial, 2).setUsage(THREE.DynamicDrawUsage);
-    this.paramsAttr = new THREE.BufferAttribute(nextParams, 3).setUsage(THREE.DynamicDrawUsage);
-    this.coneAttr = new THREE.BufferAttribute(nextCone, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col0Attr = new THREE.BufferAttribute(nextCol0, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col1Attr = new THREE.BufferAttribute(nextCol1, 4).setUsage(THREE.DynamicDrawUsage);
-    this.col2Attr = new THREE.BufferAttribute(nextCol2, 4).setUsage(THREE.DynamicDrawUsage);
-
-    this.geom.setAttribute('position', this.posAttr);
-    this.geom.setAttribute('aRadialOffset', this.radialAttr);
-    this.geom.setAttribute('aFanParams', this.paramsAttr);
-    this.geom.setAttribute('aConeParams', this.coneAttr);
-    this.geom.setAttribute('aColor0', this.col0Attr);
-    this.geom.setAttribute('aColor1', this.col1Attr);
-    this.geom.setAttribute('aColor2', this.col2Attr);
-    this.maxVerts = nextMax;
-    this.lastUploadedCount = -1;
-  }
-
-  private mixHash(v: number): void {
-    const iv = Math.imul(v | 0, 1);
-    this.frameHash1 = Math.imul(this.frameHash1 ^ iv, 16777619);
-    this.frameHash2 = Math.imul(this.frameHash2 ^ (iv + 0x9e3779b9), 2246822519);
-  }
-
-  public addFan(
-    fan: FanMeshData,
-    innerRadius: number,
-    range: number,
-    stopPos: number,
-    c0Hex: number,
-    a0: number,
-    c1Hex: number,
-    a1: number,
-    c2Hex: number,
-    a2: number,
-    cone?: { angle: number; innerHalfRad: number; outerHalfRad: number }
-  ): void {
-    const vCount = fan.vertexCount;
-    if (vCount <= 0) return;
-
-    this.mixHash(fan.version);
-    this.mixHash(vCount);
-    this.mixHash(Math.round(fan.positions[0] ?? 0));
-    this.mixHash(Math.round(fan.positions[1] ?? 0));
-    this.mixHash(c0Hex);
-    this.mixHash(Math.round(a0 * 1000));
-    this.mixHash(c1Hex);
-    this.mixHash(Math.round(a1 * 1000));
-    this.mixHash(Math.round(range));
-    if (cone) {
-      this.mixHash(Math.round(cone.angle * 1000));
-      this.mixHash(Math.round(cone.innerHalfRad * 1000));
-      this.mixHash(Math.round(cone.outerHalfRad * 1000));
-    } else {
-      this.mixHash(0x7fffffff);
-    }
-
-    this.ensureCapacity(vCount);
-
-    const vBase = this.vertexCursor;
-    this.posArr.set(fan.positions.subarray(0, vCount * 3), vBase * 3);
-    this.radialArr.set(fan.radialOffsets.subarray(0, vCount * 2), vBase * 2);
-
-    this.c0.setHex(c0Hex);
-    this.c1.setHex(c1Hex);
-    this.c2.setHex(c2Hex);
-
-    const r0 = this.c0.r;
-    const g0 = this.c0.g;
-    const b0 = this.c0.b;
-    const r1 = this.c1.r;
-    const g1 = this.c1.g;
-    const b1 = this.c1.b;
-    const r2 = this.c2.r;
-    const g2 = this.c2.g;
-    const b2 = this.c2.b;
-
-    const cdx = cone ? Math.cos(cone.angle) : 1;
-    const cdy = cone ? -Math.sin(cone.angle) : 0;
-    const cosIn = cone ? Math.cos(cone.innerHalfRad) : -1.5;
-    const cosOut = cone ? Math.min(cosIn - 0.001, Math.cos(cone.outerHalfRad)) : -2.0;
-
-    const paramsArr = this.paramsArr;
-    const coneArr = this.coneArr;
-    const col0Arr = this.col0Arr;
-    const col1Arr = this.col1Arr;
-    const col2Arr = this.col2Arr;
-
-    let i3 = vBase * 3;
-    let i4 = vBase * 4;
-    for (let i = 0; i < vCount; i++) {
-      paramsArr[i3] = innerRadius;
-      paramsArr[i3 + 1] = range;
-      paramsArr[i3 + 2] = stopPos;
-      i3 += 3;
-
-      coneArr[i4] = cdx;
-      coneArr[i4 + 1] = cdy;
-      coneArr[i4 + 2] = cosIn;
-      coneArr[i4 + 3] = cosOut;
-
-      col0Arr[i4] = r0;
-      col0Arr[i4 + 1] = g0;
-      col0Arr[i4 + 2] = b0;
-      col0Arr[i4 + 3] = a0;
-
-      col1Arr[i4] = r1;
-      col1Arr[i4 + 1] = g1;
-      col1Arr[i4 + 2] = b1;
-      col1Arr[i4 + 3] = a1;
-
-      col2Arr[i4] = r2;
-      col2Arr[i4 + 1] = g2;
-      col2Arr[i4 + 2] = b2;
-      col2Arr[i4 + 3] = a2;
-      i4 += 4;
-    }
-
-    this.vertexCursor = vBase + vCount;
-  }
-
-  public endFrame(): void {
-    const count = this.vertexCursor;
-    if (count === 0) {
-      this.geom.setDrawRange(0, 0);
-      this.mesh.visible = false;
-      this.lastUploadedCount = 0;
-      return;
-    }
-
-    if (
-      count === this.lastUploadedCount &&
-      this.frameHash1 === this.lastHash1 &&
-      this.frameHash2 === this.lastHash2
-    ) {
-      this.geom.setDrawRange(0, count);
-      this.mesh.visible = true;
-      return;
-    }
-
-    this.lastUploadedCount = count;
-    this.lastHash1 = this.frameHash1;
-    this.lastHash2 = this.frameHash2;
-
-    this.posAttr.clearUpdateRanges();
-    this.posAttr.addUpdateRange(0, count * 3);
-    this.posAttr.needsUpdate = true;
-
-    this.radialAttr.clearUpdateRanges();
-    this.radialAttr.addUpdateRange(0, count * 2);
-    this.radialAttr.needsUpdate = true;
-
-    this.paramsAttr.clearUpdateRanges();
-    this.paramsAttr.addUpdateRange(0, count * 3);
-    this.paramsAttr.needsUpdate = true;
-
-    this.coneAttr.clearUpdateRanges();
-    this.coneAttr.addUpdateRange(0, count * 4);
-    this.coneAttr.needsUpdate = true;
-
-    this.col0Attr.clearUpdateRanges();
-    this.col0Attr.addUpdateRange(0, count * 4);
-    this.col0Attr.needsUpdate = true;
-
-    this.col1Attr.clearUpdateRanges();
-    this.col1Attr.addUpdateRange(0, count * 4);
-    this.col1Attr.needsUpdate = true;
-
-    this.col2Attr.clearUpdateRanges();
-    this.col2Attr.addUpdateRange(0, count * 4);
-    this.col2Attr.needsUpdate = true;
-
-    this.geom.setDrawRange(0, count);
-    this.mesh.visible = true;
-  }
-
-  public dispose(): void {
-    this.parent.remove(this.mesh);
-    this.geom.dispose();
-    this.mat.dispose();
-  }
-}
-
 class DynamicLineBatch {
   private geom: THREE.BufferGeometry;
+  private mat: THREE.LineBasicMaterial;
+  private lines: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
   private posAttr: THREE.BufferAttribute;
   private posArr: Float32Array;
-  private mat: THREE.LineBasicMaterial;
-  private lines: THREE.LineSegments;
   private vertexCursor = 0;
   private maxVerts: number;
-  private zPlane: number;
 
   constructor(
     private parent: THREE.Object3D,
-    color: number,
+    colorHex: number,
     opacity: number,
     renderOrder: number,
-    initialVerts = 512,
+    initialSegments = 256,
     depthTest = false,
-    zPlane = 0
+    private defaultZ = 0
   ) {
-    this.zPlane = zPlane;
-    this.maxVerts = initialVerts;
-    this.posArr = new Float32Array(initialVerts * 3);
+    this.maxVerts = initialSegments * 2;
+    this.posArr = new Float32Array(this.maxVerts * 3);
     this.posAttr = new THREE.BufferAttribute(this.posArr, 3).setUsage(THREE.DynamicDrawUsage);
+
     this.geom = new THREE.BufferGeometry();
     this.geom.setAttribute('position', this.posAttr);
     this.geom.setDrawRange(0, 0);
 
     this.mat = new THREE.LineBasicMaterial({
-      color,
+      color: colorHex,
       transparent: opacity < 1,
       opacity,
       depthWrite: false,
       depthTest,
     });
+
     this.lines = new THREE.LineSegments(this.geom, this.mat);
-    this.lines.frustumCulled = false;
     this.lines.visible = false;
+    this.lines.frustumCulled = false;
     this.lines.renderOrder = renderOrder;
     parent.add(this.lines);
   }
@@ -568,32 +285,28 @@ class DynamicLineBatch {
     this.vertexCursor = 0;
   }
 
-  public setStyle(color: number, opacity: number): void {
-    this.mat.color.setHex(color);
-    this.mat.opacity = opacity;
-    this.mat.transparent = opacity < 1;
-  }
-
   private ensureCapacity(addVerts: number): void {
     if (this.vertexCursor + addVerts <= this.maxVerts) return;
-    const nextMax = Math.max(this.maxVerts * 2, this.vertexCursor + addVerts + 128);
-    const nextArr = new Float32Array(nextMax * 3);
-    nextArr.set(this.posArr.subarray(0, this.vertexCursor * 3));
-    this.posArr = nextArr;
-    this.posAttr = new THREE.BufferAttribute(this.posArr, 3).setUsage(THREE.DynamicDrawUsage);
+    const nextMax = Math.max(this.maxVerts * 2, this.vertexCursor + addVerts + 256);
+    const nextPos = new Float32Array(nextMax * 3);
+    if (this.vertexCursor > 0) {
+      nextPos.set(this.posArr.subarray(0, this.vertexCursor * 3));
+    }
+    this.posArr = nextPos;
+    this.posAttr = new THREE.BufferAttribute(nextPos, 3).setUsage(THREE.DynamicDrawUsage);
     this.geom.setAttribute('position', this.posAttr);
     this.maxVerts = nextMax;
   }
 
-  public addSegment(x1: number, y1: number, x2: number, y2: number): void {
+  public addSegment(x1: number, y1: number, x2: number, y2: number, z = this.defaultZ): void {
     this.ensureCapacity(2);
-    let idx = this.vertexCursor * 3;
-    this.posArr[idx++] = x1;
-    this.posArr[idx++] = -y1;
-    this.posArr[idx++] = this.zPlane;
-    this.posArr[idx++] = x2;
-    this.posArr[idx++] = -y2;
-    this.posArr[idx++] = this.zPlane;
+    const i3 = this.vertexCursor * 3;
+    this.posArr[i3] = x1;
+    this.posArr[i3 + 1] = -y1;
+    this.posArr[i3 + 2] = z;
+    this.posArr[i3 + 3] = x2;
+    this.posArr[i3 + 4] = -y2;
+    this.posArr[i3 + 5] = z;
     this.vertexCursor += 2;
   }
 
@@ -826,6 +539,212 @@ class ThinRingBatch {
   }
 }
 
+class WorldSpriteBatch {
+  private geom: THREE.BufferGeometry;
+  private mat: THREE.MeshBasicNodeMaterial;
+  private mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicNodeMaterial>;
+  private posAttr: THREE.BufferAttribute;
+  private uvAttr: THREE.BufferAttribute;
+  private colorAttr: THREE.BufferAttribute;
+  private posArr: Float32Array;
+  private uvArr: Float32Array;
+  private colorArr: Float32Array;
+  private vertexCursor = 0;
+  private maxVerts: number;
+  private tmpColor = new THREE.Color();
+  private tmpRight = new THREE.Vector3();
+  private tmpUp = new THREE.Vector3();
+
+  constructor(
+    private parent: THREE.Object3D,
+    shipUniforms: ShipLightingUniforms,
+    softDiscTex: THREE.Texture,
+    renderOrder = 13,
+    initialQuads = 128
+  ) {
+    this.maxVerts = initialQuads * 6;
+    this.posArr = new Float32Array(this.maxVerts * 3);
+    this.uvArr = new Float32Array(this.maxVerts * 2);
+    this.colorArr = new Float32Array(this.maxVerts * 4);
+
+    this.posAttr = new THREE.BufferAttribute(this.posArr, 3).setUsage(THREE.DynamicDrawUsage);
+    this.uvAttr = new THREE.BufferAttribute(this.uvArr, 2).setUsage(THREE.DynamicDrawUsage);
+    this.colorAttr = new THREE.BufferAttribute(this.colorArr, 4).setUsage(THREE.DynamicDrawUsage);
+
+    this.geom = new THREE.BufferGeometry();
+    this.geom.setAttribute('position', this.posAttr);
+    this.geom.setAttribute('uv', this.uvAttr);
+    this.geom.setAttribute('aSpriteColor', this.colorAttr);
+    this.geom.setDrawRange(0, 0);
+
+    this.mat = createWorldSpriteBatchMaterial(shipUniforms, softDiscTex);
+    this.mesh = new THREE.Mesh(this.geom, this.mat);
+    this.mesh.visible = false;
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = renderOrder;
+    parent.add(this.mesh);
+  }
+
+  public beginFrame(): void {
+    this.vertexCursor = 0;
+  }
+
+  private ensureCapacity(addVerts: number): void {
+    if (this.vertexCursor + addVerts <= this.maxVerts) return;
+    const nextMax = Math.max(this.maxVerts * 2, this.vertexCursor + addVerts + 128);
+    const nextPos = new Float32Array(nextMax * 3);
+    const nextUv = new Float32Array(nextMax * 2);
+    const nextColor = new Float32Array(nextMax * 4);
+
+    if (this.vertexCursor > 0) {
+      nextPos.set(this.posArr.subarray(0, this.vertexCursor * 3));
+      nextUv.set(this.uvArr.subarray(0, this.vertexCursor * 2));
+      nextColor.set(this.colorArr.subarray(0, this.vertexCursor * 4));
+    }
+
+    this.posArr = nextPos;
+    this.uvArr = nextUv;
+    this.colorArr = nextColor;
+
+    this.posAttr = new THREE.BufferAttribute(nextPos, 3).setUsage(THREE.DynamicDrawUsage);
+    this.uvAttr = new THREE.BufferAttribute(nextUv, 2).setUsage(THREE.DynamicDrawUsage);
+    this.colorAttr = new THREE.BufferAttribute(nextColor, 4).setUsage(THREE.DynamicDrawUsage);
+
+    this.geom.setAttribute('position', this.posAttr);
+    this.geom.setAttribute('uv', this.uvAttr);
+    this.geom.setAttribute('aSpriteColor', this.colorAttr);
+    this.maxVerts = nextMax;
+  }
+
+  public place(
+    entry: SpriteEntry,
+    wx: number,
+    wy: number,
+    options?: {
+      rot2d?: number;
+      scaleX?: number;
+      scaleY?: number;
+      tint?: number;
+      opacity?: number;
+      renderOrder?: number;
+      z?: number;
+      billboardQuaternion?: THREE.Quaternion;
+    }
+  ): void {
+    const opacity = options?.opacity ?? 1;
+    if (opacity <= 0.002) return;
+    this.ensureCapacity(6);
+
+    const sx = (options?.scaleX ?? 1) * entry.w;
+    const sy = (options?.scaleY ?? 1) * entry.h;
+    const hx = sx * 0.5;
+    const hy = sy * 0.5;
+    const ro = options?.renderOrder ?? 8;
+    const zPos = options?.z !== undefined ? options.z : 0.14 + ro * 0.08;
+
+    this.tmpColor.setHex(options?.tint ?? 0xffffff);
+    const cr = this.tmpColor.r;
+    const cg = this.tmpColor.g;
+    const cb = this.tmpColor.b;
+
+    if (options?.billboardQuaternion) {
+      this.tmpRight.set(1, 0, 0).applyQuaternion(options.billboardQuaternion).multiplyScalar(hx);
+      this.tmpUp.set(0, 1, 0).applyQuaternion(options.billboardQuaternion).multiplyScalar(hy);
+    } else if (options?.rot2d) {
+      const a = -options.rot2d;
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      this.tmpRight.set(c * hx, s * hx, 0);
+      this.tmpUp.set(-s * hy, c * hy, 0);
+    } else {
+      this.tmpRight.set(hx, 0, 0);
+      this.tmpUp.set(0, hy, 0);
+    }
+
+    const cx = wx;
+    const cy = -wy;
+    const cz = zPos;
+    const rx = this.tmpRight.x;
+    const ry = this.tmpRight.y;
+    const rz = this.tmpRight.z;
+    const ux = this.tmpUp.x;
+    const uy = this.tmpUp.y;
+    const uz = this.tmpUp.z;
+
+    const p0x = cx - rx - ux;
+    const p0y = cy - ry - uy;
+    const p0z = cz - rz - uz;
+    const p1x = cx + rx - ux;
+    const p1y = cy + ry - uy;
+    const p1z = cz + rz - uz;
+    const p2x = cx + rx + ux;
+    const p2y = cy + ry + uy;
+    const p2z = cz + rz + uz;
+    const p3x = cx - rx + ux;
+    const p3y = cy - ry + uy;
+    const p3z = cz - rz + uz;
+
+    let i2 = this.vertexCursor * 2;
+    let i3 = this.vertexCursor * 3;
+    let i4 = this.vertexCursor * 4;
+
+    // Tri 1: p0, p1, p2
+    this.posArr[i3] = p0x; this.posArr[i3 + 1] = p0y; this.posArr[i3 + 2] = p0z;
+    this.posArr[i3 + 3] = p1x; this.posArr[i3 + 4] = p1y; this.posArr[i3 + 5] = p1z;
+    this.posArr[i3 + 6] = p2x; this.posArr[i3 + 7] = p2y; this.posArr[i3 + 8] = p2z;
+    // Tri 2: p0, p2, p3
+    this.posArr[i3 + 9] = p0x; this.posArr[i3 + 10] = p0y; this.posArr[i3 + 11] = p0z;
+    this.posArr[i3 + 12] = p2x; this.posArr[i3 + 13] = p2y; this.posArr[i3 + 14] = p2z;
+    this.posArr[i3 + 15] = p3x; this.posArr[i3 + 16] = p3y; this.posArr[i3 + 17] = p3z;
+
+    this.uvArr[i2] = 0; this.uvArr[i2 + 1] = 0;
+    this.uvArr[i2 + 2] = 1; this.uvArr[i2 + 3] = 0;
+    this.uvArr[i2 + 4] = 1; this.uvArr[i2 + 5] = 1;
+    this.uvArr[i2 + 6] = 0; this.uvArr[i2 + 7] = 0;
+    this.uvArr[i2 + 8] = 1; this.uvArr[i2 + 9] = 1;
+    this.uvArr[i2 + 10] = 0; this.uvArr[i2 + 11] = 1;
+
+    for (let k = 0; k < 6; k++) {
+      this.colorArr[i4] = cr;
+      this.colorArr[i4 + 1] = cg;
+      this.colorArr[i4 + 2] = cb;
+      this.colorArr[i4 + 3] = opacity;
+      i4 += 4;
+    }
+
+    this.vertexCursor += 6;
+  }
+
+  public endFrame(): void {
+    const count = this.vertexCursor;
+    if (count === 0) {
+      this.geom.setDrawRange(0, 0);
+      this.mesh.visible = false;
+      return;
+    }
+    this.posAttr.clearUpdateRanges();
+    this.posAttr.addUpdateRange(0, count * 3);
+    this.posAttr.needsUpdate = true;
+
+    this.uvAttr.clearUpdateRanges();
+    this.uvAttr.addUpdateRange(0, count * 2);
+    this.uvAttr.needsUpdate = true;
+
+    this.colorAttr.clearUpdateRanges();
+    this.colorAttr.addUpdateRange(0, count * 4);
+    this.colorAttr.needsUpdate = true;
+
+    this.geom.setDrawRange(0, count);
+    this.mesh.visible = true;
+  }
+
+  public dispose(): void {
+    this.parent.remove(this.mesh);
+    this.geom.dispose();
+    this.mat.dispose();
+  }
+}
+
 export class GameRenderer {
   private renderer: THREE.WebGPURenderer | null = null;
   private initialized = false;
@@ -833,37 +752,43 @@ export class GameRenderer {
   private initPromise: Promise<void> | null = null;
   private anisotropy = 1;
   private isWebGPU = false;
+  private isSoftwareGl = false;
+
+  // Core GPU TSL Lighting & Occlusion State
+  private shipUniforms: ShipLightingUniforms = createShipLightingUniforms();
+  private occGrid: OcclusionGridBuffer | null = null;
+  private lightPacker: ShipLightPacker | null = null;
 
   private sprites: DynamicSpriteLibrary | null = null;
   private bakedShip: BakedShipAssets | null = null;
   private bakedMapRef: ShipMap | null = null;
+  private prewarmedMapRef: ShipMap | null = null;
+  private upStairTileSet = new Set<number>();
   private structure3d: ShipStructure3D | null = null;
   private characters3d: ShipCharacters3D | null = null;
   private objects3d: ShipObjects3D | null = null;
   private escapes3d: ShipEscapes3D | null = null;
   private deckChunkMeshes: Array<{
     deck: ShipDeck;
-    mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+    mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicNodeMaterial>;
     geom: THREE.PlaneGeometry;
-    mat: THREE.MeshBasicMaterial;
+    bundle: ShipWorldMaterialBundle;
   }> = [];
 
   // Precomputed per-map caches
   private roomFixturesCache = new Map<string, Array<{ x: number; y: number; range: number }>>();
-  private lightPolyCache = new LightPolygonCache();
   private lastPlayerSightPolys: VisibilityVertex[][] = [];
-  private dynamicFansCache = new Map<string, FanMeshData>();
   private lastScreenWidth = 1280;
   private lastScreenHeight = 720;
+  private lastRenderReqW = 0;
+  private lastRenderReqH = 0;
+  private lastRenderReqDpr = 0;
 
-  // Shared Geometries & Scenes
+  // Shared Geometries & Unified Forward Scenes
   private unitQuadGeom = new THREE.PlaneGeometry(1, 1);
   private ndcQuadGeom = new THREE.PlaneGeometry(2, 2);
 
   private worldScene = new THREE.Scene();
-  private losScene = new THREE.Scene();
-  private lightMaskScene = new THREE.Scene();
-  private compositeScene = new THREE.Scene();
   private postScene = new THREE.Scene();
   private screenOverlayScene = new THREE.Scene();
   private vignetteScene = new THREE.Scene();
@@ -872,15 +797,14 @@ export class GameRenderer {
   private bloomExtractScene = new THREE.Scene();
   private bloomBlurHScene = new THREE.Scene();
   private bloomBlurVScene = new THREE.Scene();
-  private deckBakeWarmScene = new THREE.Scene();
-  private deckBakeMaskScene = new THREE.Scene();
+  private viewmodelScene = new THREE.Scene();
 
   // Cameras
   private worldCamera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 16 / 9, 10, 4000);
   private portalCamera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, 10, 4000);
   private screenCamera = new THREE.OrthographicCamera(0, 1280, 0, -720, 0.1, 500);
   private ndcCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
-  private deckBakeCamera = new THREE.OrthographicCamera(0, 1000, 0, -1000, 0.1, 500);
+  private viewmodelCamera = new THREE.PerspectiveCamera(58, 16 / 9, 0.2, 60);
 
   // Graphics Settings & HDR Capability State
   private graphicsSettings: GraphicsSettings = getDefaultGraphicsSettings();
@@ -892,25 +816,13 @@ export class GameRenderer {
     return tex;
   })();
 
-  // Render Targets
+  // Render Targets (Unified Forward Pipeline: world -> vignette -> post/portal/vm -> bloom -> screen)
   private sceneTarget: THREE.RenderTarget | null = null;
-  private losTarget: THREE.RenderTarget | null = null;
-  private lightMaskTarget: THREE.RenderTarget | null = null;
   private finalTarget: THREE.RenderTarget | null = null;
   private bloomATarget: THREE.RenderTarget | null = null;
   private bloomBTarget: THREE.RenderTarget | null = null;
   private probeTarget: THREE.RenderTarget | null = null;
   private portalTarget: THREE.RenderTarget | null = null;
-  private portalLosTarget: THREE.RenderTarget | null = null;
-  private deckWarmTarget: THREE.RenderTarget | null = null;
-  private deckMaskTarget: THREE.RenderTarget | null = null;
-  private deckWarmPixelW = 0;
-  private deckWarmPixelH = 0;
-  private bakedLightMapRef: ShipMap | null = null;
-  private bakedLightDeck: ShipDeck | null = null;
-  private bakedLightDoorHash1 = 0;
-  private bakedLightDoorHash2 = 0;
-  private bakedLightCeilingsVisible = false;
   private targetPixelW = 0;
   private targetPixelH = 0;
   private portalPixelSpan = 0;
@@ -919,22 +831,11 @@ export class GameRenderer {
   private oceanBundle: OceanMaterialBundle | null = null;
   private oceanMesh: THREE.Mesh | null = null;
   private skyDomeMesh: THREE.Mesh | null = null;
-  private skyLosMesh: THREE.Mesh | null = null;
-  private skyMaskMesh: THREE.Mesh | null = null;
-  private skyDomeTex: THREE.CanvasTexture | null = null;
-  private skyDomeMat: THREE.MeshBasicMaterial | null = null;
-  private skyLosMat: THREE.MeshBasicMaterial | null = null;
-  private skyMaskMat: THREE.MeshBasicMaterial | null = null;
-  private compositeBundle: CompositeMaterialBundle | null = null;
+  private skyDomeMat: THREE.MeshBasicNodeMaterial | null = null;
   private vignetteBundle: VignetteDangerMaterialBundle | null = null;
+  private vignetteQuad: THREE.Mesh | null = null;
   private portalBundle: StairPortalMaterialBundle | null = null;
   private portalQuad: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicNodeMaterial> | null = null;
-  private deckWarmQuad: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicNodeMaterial> | null = null;
-  private deckWarmTexNode: ReturnType<typeof createBakedLightmapQuadMaterial>['texNode'] | null = null;
-  private deckWarmMat: THREE.MeshBasicNodeMaterial | null = null;
-  private deckMaskQuad: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicNodeMaterial> | null = null;
-  private deckMaskTexNode: ReturnType<typeof createBakedLightmapQuadMaterial>['texNode'] | null = null;
-  private deckMaskMat: THREE.MeshBasicNodeMaterial | null = null;
   private bloomExtractBundle: BloomExtractMaterialBundle | null = null;
   private bloomBlurHBundle: BloomBlurMaterialBundle | null = null;
   private bloomBlurVBundle: BloomBlurMaterialBundle | null = null;
@@ -945,30 +846,14 @@ export class GameRenderer {
   private readbackBlitBundle: ScreenBlitMaterialBundle | null = null;
   private screenBlitMesh: THREE.Mesh | null = null;
   private readbackBlitMesh: THREE.Mesh | null = null;
-  private compositeQuad: THREE.Mesh | null = null;
-  private vignetteQuad: THREE.Mesh | null = null;
-  private deckBakeWarmFans: FanBatch | null = null;
-  private deckBakeMaskFans: FanBatch | null = null;
 
-  // Pools
-  private worldSprites: SpritePool | null = null;
+  // Sprite Pools & Batches
+  private worldSpriteBatch: WorldSpriteBatch | null = null;
   private postSprites: SpritePool | null = null;
   private screenSprites: SpritePool | null = null;
-  private poweredWarmWallFans: FanBatch | null = null;
-  private staticWarmFans: FanBatch | null = null;
-  private worldWarmFans: FanBatch | null = null;
-  private poweredMaskWallFans: FanBatch | null = null;
-  private staticMaskFans: FanBatch | null = null;
-  private lightMaskFans: FanBatch | null = null;
-  private losFans: FanBatch | null = null;
-  private portalLosFans: FanBatch | null = null;
 
-  // Dynamic Line Batches
+  // Dynamic Line & Debug Batches
   private wakeLines: DynamicLineBatch | null = null;
-  private worldLinesDark: DynamicLineBatch | null = null;
-  private worldLinesSteel: DynamicLineBatch | null = null;
-  private worldLinesLight: DynamicLineBatch | null = null;
-  private worldLinesTeal: DynamicLineBatch | null = null;
   private postLinesSlate: DynamicLineBatch | null = null;
   private postLinesCyan: DynamicLineBatch | null = null;
   private postLinesAmber: DynamicLineBatch | null = null;
@@ -978,20 +863,40 @@ export class GameRenderer {
   private postLinesRed: DynamicLineBatch | null = null;
   private postLinesWhite: DynamicLineBatch | null = null;
   private ringBatch: ThinRingBatch | null = null;
-  private bruteFovFanBatch: FanBatch | null = null;
+  private bruteFovGeom: THREE.BufferGeometry | null = null;
+  private bruteFovMat: THREE.MeshBasicMaterial | null = null;
+  private bruteFovMesh: THREE.Mesh | null = null;
+  private bruteFovPosArr = new Float32Array(32 * 3 * 3);
 
-  // Cached small procedural label textures (black probe labels + stair portal badge)
+  // Cached small procedural label textures & scratch math
   private textBadgeCache = new Map<string, SpriteEntry>();
   private readbackQueue: Promise<void> = Promise.resolve();
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
   private raycastScratch: THREE.Intersection[] = [];
   private raycastOccScratch: THREE.Intersection[] = [];
+  private rayTargetsScratch: THREE.Object3D[] = [];
+  private rayOcclScratch: THREE.Object3D[] = [];
+  private fpOccScratch: THREE.Object3D[] = [];
+  private gridOccScratch: Grid3DOcclusionHit = { t: 0, kind: 'WALL', ownerKey: '' };
+  private eyeRaycaster = new THREE.Raycaster();
+  private eyeOccScratch: THREE.Intersection[] = [];
+  private eyeRayDir = new THREE.Vector3();
+  private eyeTargetVec = new THREE.Vector3();
   private tmpVec2 = new THREE.Vector2();
   private tmpVec3 = new THREE.Vector3();
   private _groundPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
   private _hitVec3 = new THREE.Vector3();
   private tmpColor = new THREE.Color();
+
+  // First-person held glowstick viewmodel
+  private vmGlowstickRoot: THREE.Group | null = null;
+  private vmGlowstickBundle: ShadedCharacterMaterialBundle | null = null;
+  private vmGlowstickAuraMat: THREE.MeshBasicMaterial | null = null;
+  private vmGlowstickAuraMesh: THREE.Mesh | null = null;
+  private vmGlowstickAuraTex: THREE.CanvasTexture | null = null;
+  private vmGeoms: THREE.BufferGeometry[] = [];
+  private vmMaterials: THREE.Material[] = [];
 
   private setColorFromCss(target: THREE.Color, css: string): THREE.Color {
     if (css.startsWith('rgb')) {
@@ -1072,6 +977,23 @@ export class GameRenderer {
         device?: GPUDevice;
       };
       this.isWebGPU = Boolean(backend?.isWebGPUBackend);
+      if (!this.isWebGPU) {
+        try {
+          const gl = (canvas.getContext('webgl2') ||
+            canvas.getContext('webgl')) as WebGLRenderingContext | null;
+          if (gl) {
+            const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
+            const rendererStr = String(
+              dbgInfo
+                ? gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL)
+                : gl.getParameter(gl.RENDERER) ?? ''
+            );
+            this.isSoftwareGl = /swiftshader|llvmpipe|softpipe|software/i.test(rendererStr);
+          }
+        } catch {
+          this.isSoftwareGl = false;
+        }
+      }
       this.hdrCapabilities = detectHdrCapabilities();
       this.anisotropy = Math.min(4, renderer.getMaxAnisotropy?.() ?? 1);
 
@@ -1088,43 +1010,40 @@ export class GameRenderer {
       this.portalCamera.position.set(0, 0, 500);
       this.screenCamera.position.set(0, 0, 100);
       this.ndcCamera.position.set(0, 0, 5);
-      this.deckBakeCamera.position.set(0, 0, 100);
 
       this.sprites = createDynamicSpriteLibrary(44, this.anisotropy);
-      this.characters3d = new ShipCharacters3D(this.worldScene, this.anisotropy);
+      this.characters3d = new ShipCharacters3D(this.worldScene, this.anisotropy, this.shipUniforms);
 
-      // Ocean background quad
-      this.oceanBundle = createOceanMaterial();
+      // Ocean background quad (TSL DDA-occluded; renderOrder=11 draws after ship solids for early-Z)
+      this.oceanBundle = createOceanMaterial(this.shipUniforms);
       this.oceanMesh = new THREE.Mesh(this.unitQuadGeom, this.oceanBundle.material);
       this.oceanMesh.frustumCulled = false;
-      this.oceanMesh.renderOrder = 0;
+      this.oceanMesh.renderOrder = 11;
       this.worldScene.add(this.oceanMesh);
 
-      this.createSkyDomes();
+      this.createSkyDome();
+      this.createFirstPersonViewmodel();
 
-      // Pools
-      this.worldSprites = new SpritePool(this.worldScene, this.unitQuadGeom, 8, 96, true, true);
+      // Batched world sprites & overlay sprite pools
+      this.worldSpriteBatch = new WorldSpriteBatch(
+        this.worldScene,
+        this.shipUniforms,
+        this.sprites.softDisc.texture,
+        13,
+        128
+      );
       this.postSprites = new SpritePool(this.postScene, this.unitQuadGeom, 1, 24, false, false);
-      this.screenSprites = new SpritePool(this.screenOverlayScene, this.unitQuadGeom, 2, 16, false, false);
+      this.screenSprites = new SpritePool(
+        this.screenOverlayScene,
+        this.unitQuadGeom,
+        2,
+        16,
+        false,
+        false
+      );
 
-      this.poweredWarmWallFans = new FanBatch(this.worldScene, 19, 8192, true);
-      this.staticWarmFans = new FanBatch(this.worldScene, 19, 16384, true);
-      this.worldWarmFans = new FanBatch(this.worldScene, 20, 4096, true);
-      this.poweredMaskWallFans = new FanBatch(this.lightMaskScene, 2, 8192, true);
-      this.staticMaskFans = new FanBatch(this.lightMaskScene, 3, 16384, true);
-      this.lightMaskFans = new FanBatch(this.lightMaskScene, 4, 4096, true);
-      this.deckBakeWarmFans = new FanBatch(this.deckBakeWarmScene, 0, 20480, false);
-      this.deckBakeMaskFans = new FanBatch(this.deckBakeMaskScene, 0, 20480, false);
-      this.losFans = new FanBatch(this.losScene, 2, 2048, true);
-      this.portalLosFans = new FanBatch(this.losScene, 2, 2048, true);
-
-      // Line batches
+      // Line & debug FOV batches
       this.wakeLines = new DynamicLineBatch(this.worldScene, 0x7dd3fc, 0.14, 1, 1024, true, -0.35);
-      this.worldLinesDark = new DynamicLineBatch(this.worldScene, 0x090d14, 0.9, 5, 128, true, 0.48);
-      this.worldLinesSteel = new DynamicLineBatch(this.worldScene, 0x64748b, 0.95, 5, 128, true, 0.48);
-      this.worldLinesLight = new DynamicLineBatch(this.worldScene, 0xe2e8f0, 0.95, 5, 128, true, 0.48);
-      this.worldLinesTeal = new DynamicLineBatch(this.worldScene, 0x2dd4bf, 0.45, 4, 256, true, 0.45);
-
       this.postLinesSlate = new DynamicLineBatch(this.postScene, 0x0f172a, 0.85, 0, 128);
       this.postLinesCyan = new DynamicLineBatch(this.postScene, 0x38bdf8, 0.85, 5, 512);
       this.postLinesAmber = new DynamicLineBatch(this.postScene, 0xfbbf24, 0.9, 5, 256);
@@ -1135,7 +1054,25 @@ export class GameRenderer {
       this.postLinesWhite = new DynamicLineBatch(this.postScene, 0xf8fafc, 0.72, 2, 128);
       this.ringBatch = new ThinRingBatch(this.postScene, 2, 64);
 
-      this.bruteFovFanBatch = new FanBatch(this.postScene, 4, 512, false);
+      this.bruteFovGeom = new THREE.BufferGeometry();
+      this.bruteFovGeom.setAttribute(
+        'position',
+        new THREE.BufferAttribute(this.bruteFovPosArr, 3).setUsage(THREE.DynamicDrawUsage)
+      );
+      this.bruteFovGeom.setDrawRange(0, 0);
+      this.bruteFovMat = new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        transparent: true,
+        opacity: 0.14,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      this.bruteFovMesh = new THREE.Mesh(this.bruteFovGeom, this.bruteFovMat);
+      this.bruteFovMesh.visible = false;
+      this.bruteFovMesh.frustumCulled = false;
+      this.bruteFovMesh.renderOrder = 4;
+      this.postScene.add(this.bruteFovMesh);
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.graphicsSettings.resolutionScale;
       this.ensureRenderTargets(window.innerWidth, window.innerHeight, dpr);
@@ -1169,6 +1106,19 @@ export class GameRenderer {
     const renderer = this.renderer;
     if (!renderer) return;
 
+    if (
+      width === this.lastRenderReqW &&
+      height === this.lastRenderReqH &&
+      Math.abs(dpr - this.lastRenderReqDpr) < 1e-4 &&
+      this.finalTarget
+    ) {
+      return;
+    }
+
+    this.lastRenderReqW = width;
+    this.lastRenderReqH = height;
+    this.lastRenderReqDpr = dpr;
+
     renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
     renderer.getDrawingBufferSize(this.tmpVec2);
@@ -1185,54 +1135,34 @@ export class GameRenderer {
     const bh = Math.max(64, Math.floor(ph / 4));
 
     this.sceneTarget?.dispose();
-    this.losTarget?.dispose();
-    this.lightMaskTarget?.dispose();
     this.finalTarget?.dispose();
     this.bloomATarget?.dispose();
     this.bloomBTarget?.dispose();
     this.probeTarget?.dispose();
 
     this.sceneTarget = this.createRt(pw, ph, THREE.HalfFloatType, true);
-    this.losTarget = this.createRt(pw, ph, THREE.UnsignedByteType, true);
-    this.lightMaskTarget = this.createRt(pw, ph, THREE.HalfFloatType, true);
-    this.finalTarget = this.createRt(pw, ph, THREE.HalfFloatType, false);
+    this.finalTarget = this.createRt(pw, ph, THREE.HalfFloatType, true);
     this.bloomATarget = this.createRt(bw, bh, THREE.HalfFloatType, false);
     this.bloomBTarget = this.createRt(bw, bh, THREE.HalfFloatType, false);
     this.probeTarget = this.createRt(pw, ph, THREE.UnsignedByteType, false);
 
-    if (!this.compositeBundle) {
-      this.compositeBundle = createDarknessCompositeMaterial(
-        this.sceneTarget.texture,
-        this.losTarget.texture,
-        this.lightMaskTarget.texture
-      );
-      this.compositeQuad = new THREE.Mesh(this.ndcQuadGeom, this.compositeBundle.material);
-      this.compositeQuad.frustumCulled = false;
-      this.compositeScene.add(this.compositeQuad);
-    } else {
-      this.compositeBundle.sceneTexNode.value = this.sceneTarget.texture;
-      this.compositeBundle.losTexNode.value = this.losTarget.texture;
-      this.compositeBundle.lightTexNode.value = this.lightMaskTarget.texture;
-    }
-
     if (!this.vignetteBundle) {
-      this.vignetteBundle = createVignetteAndDangerMaterial(this.losTarget.texture);
+      this.vignetteBundle = createVignetteAndDangerMaterial(this.sceneTarget.texture);
       this.vignetteQuad = new THREE.Mesh(this.ndcQuadGeom, this.vignetteBundle.material);
       this.vignetteQuad.frustumCulled = false;
       this.vignetteScene.add(this.vignetteQuad);
     } else {
-      this.vignetteBundle.losTexNode.value = this.losTarget.texture;
+      this.vignetteBundle.uSceneTex.value = this.sceneTarget.texture;
     }
 
     if (!this.bloomExtractBundle) {
       this.bloomExtractBundle = createBloomExtractMaterial(this.finalTarget.texture);
-      this.bloomExtractBundle.uThreshold.value = 0.78;
-      this.bloomExtractBundle.uKnee.value = 0.30;
+      this.bloomExtractBundle.uThreshold.value = 0.94;
       this.bloomExtractMesh = new THREE.Mesh(this.ndcQuadGeom, this.bloomExtractBundle.material);
       this.bloomExtractMesh.frustumCulled = false;
       this.bloomExtractScene.add(this.bloomExtractMesh);
     } else {
-      this.bloomExtractBundle.texNode.value = this.finalTarget.texture;
+      this.bloomExtractBundle.sceneTexNode.value = this.finalTarget.texture;
     }
 
     if (!this.bloomBlurHBundle) {
@@ -1243,7 +1173,7 @@ export class GameRenderer {
     } else {
       this.bloomBlurHBundle.texNode.value = this.bloomATarget.texture;
     }
-    this.bloomBlurHBundle.uTexelStep.value.set(1 / bw, 0);
+    this.bloomBlurHBundle.uTexelOffset.value.set(1 / bw, 0);
 
     if (!this.bloomBlurVBundle) {
       this.bloomBlurVBundle = createBloomBlurMaterial(this.bloomBTarget.texture);
@@ -1253,13 +1183,12 @@ export class GameRenderer {
     } else {
       this.bloomBlurVBundle.texNode.value = this.bloomBTarget.texture;
     }
-    this.bloomBlurVBundle.uTexelStep.value.set(0, 1 / bh);
+    this.bloomBlurVBundle.uTexelOffset.value.set(0, 1 / bh);
 
     if (!this.screenBlitBundle) {
       this.screenBlitBundle = createScreenBlitMaterial(
         this.finalTarget.texture,
-        this.bloomATarget.texture,
-        this.losTarget.texture
+        this.bloomATarget.texture
       );
       this.screenBlitMesh = new THREE.Mesh(this.ndcQuadGeom, this.screenBlitBundle.material);
       this.screenBlitMesh.frustumCulled = false;
@@ -1267,14 +1196,12 @@ export class GameRenderer {
     } else {
       this.screenBlitBundle.texNode.value = this.finalTarget.texture;
       this.screenBlitBundle.bloomTexNode.value = this.bloomATarget.texture;
-      this.screenBlitBundle.losTexNode.value = this.losTarget.texture;
     }
 
     if (!this.readbackBlitBundle) {
       this.readbackBlitBundle = createSrgbReadbackBlitMaterial(
         this.finalTarget.texture,
-        this.bloomATarget.texture,
-        this.losTarget.texture
+        this.bloomATarget.texture
       );
       this.readbackBlitMesh = new THREE.Mesh(this.ndcQuadGeom, this.readbackBlitBundle.material);
       this.readbackBlitMesh.frustumCulled = false;
@@ -1282,33 +1209,25 @@ export class GameRenderer {
     } else {
       this.readbackBlitBundle.texNode.value = this.finalTarget.texture;
       this.readbackBlitBundle.bloomTexNode.value = this.bloomATarget.texture;
-      this.readbackBlitBundle.losTexNode.value = this.losTarget.texture;
     }
   }
 
   private ensurePortalTargets(pixelSpan: number): void {
     const span = Math.max(64, Math.round(pixelSpan));
-    if (this.portalPixelSpan === span && this.portalTarget && this.portalLosTarget) return;
+    if (this.portalPixelSpan === span && this.portalTarget) return;
 
     this.portalPixelSpan = span;
     this.portalTarget?.dispose();
-    this.portalLosTarget?.dispose();
-
     this.portalTarget = this.createRt(span, span, THREE.HalfFloatType, true);
-    this.portalLosTarget = this.createRt(span, span, THREE.UnsignedByteType, true);
 
     if (!this.portalBundle) {
-      this.portalBundle = createStairPortalMaterial(
-        this.portalTarget.texture,
-        this.portalLosTarget.texture
-      );
+      this.portalBundle = createStairPortalMaterial(this.portalTarget.texture);
       this.portalQuad = new THREE.Mesh(this.unitQuadGeom, this.portalBundle.material);
       this.portalQuad.frustumCulled = false;
       this.portalQuad.renderOrder = 0;
       this.screenOverlayScene.add(this.portalQuad);
     } else {
       this.portalBundle.portalTexNode.value = this.portalTarget.texture;
-      this.portalBundle.portalLosTexNode.value = this.portalLosTarget.texture;
     }
   }
 
@@ -1318,7 +1237,7 @@ export class GameRenderer {
     for (const ch of this.deckChunkMeshes) {
       this.worldScene.remove(ch.mesh);
       ch.geom.dispose();
-      ch.mat.dispose();
+      ch.bundle.material.dispose();
     }
     this.deckChunkMeshes = [];
     this.bakedShip?.dispose();
@@ -1329,50 +1248,64 @@ export class GameRenderer {
     this.objects3d = null;
     this.escapes3d?.dispose();
     this.escapes3d = null;
+    this.occGrid?.dispose();
+    this.occGrid = null;
+    this.lightPacker?.dispose();
+    this.lightPacker = null;
 
     this.roomFixturesCache.clear();
-    this.lightPolyCache.clear();
-    this.poweredWarmWallFans?.clear();
-    this.staticWarmFans?.clear();
-    this.worldWarmFans?.clear();
-    this.poweredMaskWallFans?.clear();
-    this.staticMaskFans?.clear();
-    this.lightMaskFans?.clear();
-    this.dynamicFansCache.clear();
-    this.bakedLightMapRef = null;
-    this.bakedLightDeck = null;
+    this.lastPlayerSightPolys = [];
+    this.prewarmedMapRef = null;
+    this.upStairTileSet.clear();
+    for (let i = 0; i < map.stairwells.length; i++) {
+      const st = map.stairwells[i];
+      if (st.direction === 'UP') {
+        this.upStairTileSet.add(st.ty * map.width + st.tx);
+      }
+    }
 
     this.bakedShip = bakeShipDeckChunks(map, this.anisotropy);
     this.bakedMapRef = map;
 
+    this.occGrid = new OcclusionGridBuffer(map);
+    this.lightPacker = new ShipLightPacker();
+    this.shipUniforms.occTexNode.value = this.occGrid.texture;
+    this.shipUniforms.lightTexNode.value = this.lightPacker.texture;
+    this.shipUniforms.uMapGridSize.value.set(
+      map.width,
+      map.height,
+      map.tileSize,
+      map.tileSize * WALL_HEIGHT_RATIO
+    );
+
     for (const ch of this.bakedShip.chunks) {
       const geom = new THREE.PlaneGeometry(ch.wPx, ch.hPx);
-      const mat = new THREE.MeshBasicMaterial({
+      const bundle = createShipWorldMaterial(this.shipUniforms, {
         map: ch.texture,
         alphaTest: 0.5,
         transparent: false,
         depthWrite: true,
         depthTest: true,
+        roughness: 0.78,
+        metalness: 0.24,
       });
-      const mesh = new THREE.Mesh(geom, mat);
+      const mesh = new THREE.Mesh(geom, bundle.material);
       mesh.position.set(ch.xPx + ch.wPx * 0.5, -(ch.yPx + ch.hPx * 0.5), 0);
-      mesh.renderOrder = 2;
+      mesh.renderOrder = 1;
       mesh.frustumCulled = false;
       this.worldScene.add(mesh);
-      this.deckChunkMeshes.push({ deck: ch.deck, mesh, geom, mat });
+      this.deckChunkMeshes.push({ deck: ch.deck, mesh, geom, bundle });
     }
 
     this.structure3d = new ShipStructure3D(
       map,
       this.anisotropy,
       this.worldScene,
-      this.losScene,
-      this.lightMaskScene
+      this.shipUniforms
     );
-    this.objects3d = new ShipObjects3D(map, this.worldScene);
-    this.escapes3d = new ShipEscapes3D(map, this.worldScene);
+    this.objects3d = new ShipObjects3D(map, this.worldScene, this.shipUniforms);
+    this.escapes3d = new ShipEscapes3D(map, this.worldScene, this.shipUniforms);
 
-    // Precompute all room light fixture coordinates once per map
     for (const sw of map.lightSwitches) {
       this.roomFixturesCache.set(sw.id, this.computeRoomLightFixturesOnce(map, sw));
     }
@@ -1429,15 +1362,19 @@ export class GameRenderer {
       { x: centerPt.x, y: centerPt.y, range },
     ];
 
-    if (rm.x2 - rm.x1 >= 7) {
-      const leftPt = this.findNearestWalkableInRoom(map, sw.roomId, (rm.x1 + 1.5) * ts, rcy);
-      const rightPt = this.findNearestWalkableInRoom(map, sw.roomId, (rm.x2 - 0.5) * ts, rcy);
-      if (Math.hypot(leftPt.x - centerPt.x, leftPt.y - centerPt.y) > ts * 1.8) {
-        fixtures.push({ x: leftPt.x, y: leftPt.y, range: range * 0.9 });
+    const addUnique = (pt: { x: number; y: number }, r: number) => {
+      if (fixtures.every((f) => Math.hypot(pt.x - f.x, pt.y - f.y) > ts * 1.6)) {
+        fixtures.push({ x: pt.x, y: pt.y, range: r });
       }
-      if (Math.hypot(rightPt.x - centerPt.x, rightPt.y - centerPt.y) > ts * 1.8) {
-        fixtures.push({ x: rightPt.x, y: rightPt.y, range: range * 0.9 });
-      }
+    };
+
+    if (rm.x2 - rm.x1 >= 5) {
+      addUnique(this.findNearestWalkableInRoom(map, sw.roomId, (rm.x1 + 1.5) * ts, rcy), range * 0.92);
+      addUnique(this.findNearestWalkableInRoom(map, sw.roomId, (rm.x2 - 0.5) * ts, rcy), range * 0.92);
+    }
+    if (rm.y2 - rm.y1 >= 5) {
+      addUnique(this.findNearestWalkableInRoom(map, sw.roomId, rcx, (rm.y1 + 1.5) * ts), range * 0.92);
+      addUnique(this.findNearestWalkableInRoom(map, sw.roomId, rcx, (rm.y2 - 0.5) * ts), range * 0.92);
     }
 
     return fixtures;
@@ -1503,106 +1440,156 @@ export class GameRenderer {
     return entry;
   }
 
-  private createSkyDomes(): void {
-    const w = 512;
-    const h = 256;
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext('2d')!;
-
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0.0, '#0e1b30');
-    grad.addColorStop(0.45, '#1a304d');
-    grad.addColorStop(0.82, '#2d4c70');
-    grad.addColorStop(1.0, '#162840');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Procedural stormy cloud bands, subtle cold stars & moonlight rift
-    let seed = 42031;
-    const rnd = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-    for (let i = 0; i < 42; i++) {
-      const sx = rnd() * w;
-      const sy = rnd() * h * 0.55;
-      const sz = rnd() > 0.72 ? 1.5 : 1.0;
-      ctx.fillStyle = `rgba(219, 234, 254, ${(0.22 + rnd() * 0.45).toFixed(2)})`;
-      ctx.fillRect(sx, sy, sz, sz);
-    }
-    for (let i = 0; i < 65; i++) {
-      const cx = rnd() * w;
-      const cy = h * (0.18 + rnd() * 0.72);
-      const rx = 28 + rnd() * 78;
-      const ry = 8 + rnd() * 22;
-      const bright = rnd() > 0.65;
-      const cg = ctx.createRadialGradient(cx, cy, 1, cx, cy, rx);
-      cg.addColorStop(0, bright ? 'rgba(96, 134, 178, 0.28)' : 'rgba(12, 22, 38, 0.34)');
-      cg.addColorStop(1, 'rgba(12, 22, 38, 0)');
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.scale(1, ry / rx);
-      ctx.fillStyle = cg;
-      ctx.beginPath();
-      ctx.arc(0, 0, rx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    const moonG = ctx.createRadialGradient(w * 0.72, h * 0.32, 4, w * 0.72, h * 0.32, 110);
-    moonG.addColorStop(0, 'rgba(198, 222, 248, 0.45)');
-    moonG.addColorStop(0.35, 'rgba(110, 146, 190, 0.22)');
-    moonG.addColorStop(1, 'rgba(22, 40, 64, 0)');
-    ctx.fillStyle = moonG;
-    ctx.fillRect(0, 0, w, h);
-
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.needsUpdate = true;
-    this.skyDomeTex = tex;
-
-    // Upper hemisphere + slight sub-horizon margin (Z-up)
-    const skyGeom = new THREE.SphereGeometry(2800, 32, 16, 0, Math.PI * 2, 0, Math.PI * 0.525);
+  private createSkyDome(): void {
+    const skyGeom = new THREE.SphereGeometry(2800, 32, 16, 0, Math.PI * 2, 0, Math.PI * 0.53);
     skyGeom.rotateX(Math.PI * 0.5);
 
-    this.skyDomeMat = new THREE.MeshBasicMaterial({
-      map: tex,
-      side: THREE.BackSide,
-      depthWrite: true,
-      depthTest: true,
-    });
+    this.skyDomeMat = createShipSkyDomeMaterial(this.shipUniforms);
     this.skyDomeMesh = new THREE.Mesh(skyGeom, this.skyDomeMat);
     this.skyDomeMesh.frustumCulled = false;
-    this.skyDomeMesh.renderOrder = 0;
+    this.skyDomeMesh.renderOrder = 12;
     this.skyDomeMesh.visible = false;
     this.worldScene.add(this.skyDomeMesh);
+  }
 
-    this.skyLosMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      side: THREE.BackSide,
+  private createFirstPersonViewmodel(): void {
+    const root = new THREE.Group();
+    root.position.set(-2.65, -2.05, -6.2);
+    root.rotation.set(0.18, -0.34, -0.2);
+
+    const sleeveBundle = createShadedCharacterMaterial({
+      color: 0x1e3a5f,
+      roughness: 0.72,
+      metalness: 0.08,
+    });
+    const gloveBundle = createShadedCharacterMaterial({
+      color: 0x3b4859,
+      roughness: 0.7,
+      metalness: 0.12,
+    });
+    const capBundle = createShadedCharacterMaterial({
+      color: 0x0f172a,
+      roughness: 0.48,
+      metalness: 0.28,
+    });
+    const glowBundle = createShadedCharacterMaterial({
+      color: 0x34d399,
+      roughness: 0.2,
+      metalness: 0.05,
+      emissiveColor: 0x10b981,
+      emissiveStrength: 1.5,
+    });
+
+    const forearmGeom = new THREE.CylinderGeometry(0.46, 0.56, 4.2, 12);
+    const forearm = new THREE.Mesh(forearmGeom, sleeveBundle.material);
+    forearm.position.set(-0.6, -2.1, 1.3);
+    forearm.rotation.set(-0.55, 0, -0.32);
+
+    const handGeom = new THREE.SphereGeometry(0.48, 12, 10);
+    const hand = new THREE.Mesh(handGeom, gloveBundle.material);
+    hand.scale.set(1.05, 0.9, 1.15);
+    hand.position.set(0, -0.35, 0);
+
+    const capGeom = new THREE.CylinderGeometry(0.24, 0.24, 0.52, 12);
+    const cap = new THREE.Mesh(capGeom, capBundle.material);
+    cap.position.set(0, -0.1, 0);
+
+    const tubeGeom = new THREE.CylinderGeometry(0.2, 0.2, 2.35, 14);
+    const tube = new THREE.Mesh(tubeGeom, glowBundle.material);
+    tube.position.set(0, 1.25, 0);
+
+    const tipGeom = new THREE.SphereGeometry(0.2, 10, 8);
+    const tip = new THREE.Mesh(tipGeom, glowBundle.material);
+    tip.position.set(0, 2.42, 0);
+
+    const auraCanvas = document.createElement('canvas');
+    auraCanvas.width = 64;
+    auraCanvas.height = 64;
+    const actx = auraCanvas.getContext('2d');
+    if (actx) {
+      const grad = actx.createRadialGradient(32, 32, 2, 32, 32, 32);
+      grad.addColorStop(0, 'rgba(167, 243, 208, 0.95)');
+      grad.addColorStop(0.42, 'rgba(52, 211, 153, 0.42)');
+      grad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      actx.fillStyle = grad;
+      actx.fillRect(0, 0, 64, 64);
+    }
+    const auraTex = new THREE.CanvasTexture(auraCanvas);
+    auraTex.colorSpace = THREE.SRGBColorSpace;
+    auraTex.needsUpdate = true;
+
+    const auraMat = new THREE.MeshBasicMaterial({
+      map: auraTex,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
       depthTest: true,
+      side: THREE.DoubleSide,
     });
-    this.skyLosMesh = new THREE.Mesh(skyGeom, this.skyLosMat);
-    this.skyLosMesh.frustumCulled = false;
-    this.skyLosMesh.renderOrder = 1;
-    this.skyLosMesh.visible = false;
-    this.losScene.add(this.skyLosMesh);
+    const auraGeom = new THREE.PlaneGeometry(3.4, 4.4);
+    const auraMesh = new THREE.Mesh(auraGeom, auraMat);
+    auraMesh.position.set(0, 1.35, -0.05);
 
-    this.skyMaskMat = new THREE.MeshBasicMaterial({
-      color: 0xd8e6f8,
-      side: THREE.BackSide,
-      depthWrite: false,
-      depthTest: true,
-    });
-    this.skyMaskMesh = new THREE.Mesh(skyGeom, this.skyMaskMat);
-    this.skyMaskMesh.frustumCulled = false;
-    this.skyMaskMesh.renderOrder = 1;
-    this.skyMaskMesh.visible = false;
-    this.lightMaskScene.add(this.skyMaskMesh);
+    root.add(forearm, hand, cap, tube, tip, auraMesh);
+    this.viewmodelScene.add(root);
+
+    this.vmGlowstickRoot = root;
+    this.vmGlowstickBundle = glowBundle;
+    this.vmGlowstickAuraMat = auraMat;
+    this.vmGlowstickAuraMesh = auraMesh;
+    this.vmGlowstickAuraTex = auraTex;
+    this.vmGeoms.push(forearmGeom, handGeom, capGeom, tubeGeom, tipGeom, auraGeom);
+    this.vmMaterials.push(
+      sleeveBundle.material,
+      gloveBundle.material,
+      capBundle.material,
+      glowBundle.material,
+      auraMat
+    );
+  }
+
+  private updateFirstPersonViewmodel(
+    engine: MonstrumGameEngine,
+    width: number,
+    height: number,
+    timeSec: number
+  ): void {
+    this.viewmodelCamera.aspect = width / Math.max(1, height);
+    this.viewmodelCamera.updateProjectionMatrix();
+    if (!this.vmGlowstickRoot) return;
+
+    const p = engine.player;
+    const stride = p.isMoving ? Math.sin(p.walkPhase) : 0;
+    const bobY = p.isMoving ? Math.abs(Math.cos(p.walkPhase)) * 0.11 : Math.sin(timeSec * 2.2) * 0.025;
+    const bobX = stride * (p.sprinting ? 0.14 : 0.07);
+    const crouchDip = p.crouching ? -0.18 : 0;
+    const pitchDrop = THREE.MathUtils.clamp(engine.fpPitchDeg, -75, 75) * 0.004;
+
+    this.vmGlowstickRoot.position.set(
+      -2.65 + bobX,
+      -2.05 - bobY + crouchDip - pitchDrop,
+      -6.2
+    );
+    this.vmGlowstickRoot.rotation.set(
+      0.18 + (p.sprinting ? 0.12 : 0) + Math.sin(timeSec * 2.5) * 0.02,
+      -0.34 - stride * 0.04,
+      -0.2 + stride * 0.03
+    );
+
+    const life = engine.getSelectedGlowstickLife() ?? 0;
+    const fadeFactor = life < 8 ? 0.38 + 0.62 * (life / 8) : 1.0;
+    const pulse = 0.92 + 0.08 * Math.sin(timeSec * 7.5);
+    if (this.vmGlowstickBundle) {
+      this.vmGlowstickBundle.uEmissiveStrength.value = 1.5 * fadeFactor * pulse;
+    }
+    if (this.vmGlowstickAuraMat) {
+      this.vmGlowstickAuraMat.opacity = 0.68 * fadeFactor * pulse;
+    }
+    if (this.vmGlowstickAuraMesh) {
+      const s = 0.95 + 0.08 * Math.sin(timeSec * 6.5);
+      this.vmGlowstickAuraMesh.scale.set(s, s, 1);
+    }
   }
 
   public getCeilingStats(): Record<ShipDeck, { tiles: number; visible: boolean }> | null {
@@ -1616,69 +1603,10 @@ export class GameRenderer {
     return engine.viewMode === 'FIRST_PERSON';
   }
 
-  private isDeck3ExteriorPos(map: ShipMap, wx: number, wy: number): boolean {
+  private isExteriorPos(map: ShipMap, deck: ShipDeck, wx: number, wy: number): boolean {
     const tx = Math.floor(wx / map.tileSize);
     const ty = Math.floor(wy / map.tileSize);
-    const bounds = map.deckBounds.DECK_3;
-    if (tx < 0 || tx >= map.width || ty < bounds.y1 || ty > bounds.y2) return true;
-    const tile = map.tiles[ty]?.[tx];
-    if (!tile || tile === 'VOID' || tile === 'EXTERIOR_DECK') return true;
-    const room = map.roomGrid[ty]?.[tx];
-    return !room || EXTERIOR_DECK3_ROOMS.has(room);
-  }
-
-  private getMaskCurtainOpts(
-    tileSize: number,
-    withCeilings = false,
-    map?: ShipMap,
-    activeDeck?: ShipDeck
-  ): FanCurtainOptions {
-    const canCap =
-      withCeilings && map && activeDeck === 'DECK_3'
-        ? (wx: number, wy: number) => !this.isDeck3ExteriorPos(map, wx, wy)
-        : undefined;
-    return {
-      wallHeight: tileSize * WALL_HEIGHT_RATIO - 0.15,
-      doorHeight: withCeilings ? tileSize * WALL_HEIGHT_RATIO - 0.15 : DOOR_HEIGHT_PX + 0.4,
-      floorZ: 0.04,
-      pushInwardPx: 0,
-      ceilingCapZ: withCeilings ? tileSize * WALL_HEIGHT_RATIO - 0.5 : undefined,
-      canCapCeiling: canCap,
-    };
-  }
-
-  private getWarmCurtainOpts(
-    tileSize: number,
-    withCeilings = false,
-    map?: ShipMap,
-    activeDeck?: ShipDeck
-  ): FanCurtainOptions {
-    const canCap =
-      withCeilings && map && activeDeck === 'DECK_3'
-        ? (wx: number, wy: number) => !this.isDeck3ExteriorPos(map, wx, wy)
-        : undefined;
-    return {
-      wallHeight: tileSize * WALL_HEIGHT_RATIO - 0.15,
-      doorHeight: withCeilings ? tileSize * WALL_HEIGHT_RATIO - 0.15 : DOOR_HEIGHT_PX + 0.4,
-      floorZ: 0.04,
-      pushInwardPx: 0.28,
-      ceilingCapZ: withCeilings ? tileSize * WALL_HEIGHT_RATIO - 0.5 : undefined,
-      canCapCeiling: canCap,
-    };
-  }
-
-  private buildDynamicFan(
-    slotKey: string,
-    ox: number,
-    oy: number,
-    poly: VisibilityVertex[],
-    closedLoop: boolean,
-    curtainOpts?: FanCurtainOptions
-  ): FanMeshData {
-    const prev = this.dynamicFansCache.get(slotKey);
-    const next = buildVisibilityFanBuffers(ox, oy, poly, closedLoop, prev, curtainOpts);
-    this.dynamicFansCache.set(slotKey, next);
-    return next;
+    return isMapTileExterior(map, deck, tx, ty);
   }
 
   public screenToWorldGround(
@@ -1737,19 +1665,47 @@ export class GameRenderer {
     }
 
     const activeDeck = engine.getCurrentDeck();
-    const targets: THREE.Object3D[] = [
-      ...this.structure3d.getRaycastTargets(activeDeck),
-      ...this.objects3d.getRaycastTargets(activeDeck),
-      ...(this.escapes3d ? this.escapes3d.getRaycastTargets(activeDeck) : []),
-    ];
-    if (targets.length === 0) {
-      engine.setRaycastTarget(null, emptyDbg);
-      return;
-    }
-
     const useCenterReticle =
       engine.viewMode === 'FIRST_PERSON' &&
       !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+    const isTopDownMode = engine.viewMode === 'TOP_DOWN' && !useCenterReticle;
+
+    const applyTopDownAuraFallback = (): boolean => {
+      if (!isTopDownMode) return false;
+      const aura = engine.resolveTopDownAuraTarget();
+      if (!aura) return false;
+      engine.setRaycastTarget(aura, {
+        hitKind: aura.kind,
+        targetId: aura.targetId,
+        subTarget: aura.subTarget ?? null,
+        inReach: true,
+        hasLos: true,
+        blockedBy: null,
+        hitDist: aura.hitDist,
+        occDist: null,
+        hitZ: aura.hitZ,
+        dist2d: aura.dist,
+      });
+      return true;
+    };
+
+    const targets = this.rayTargetsScratch;
+    targets.length = 0;
+    const sTargets = this.structure3d.getRaycastTargets(activeDeck, p.x, p.y, 320);
+    for (let i = 0; i < sTargets.length; i++) targets.push(sTargets[i]);
+    const oTargets = this.objects3d.getRaycastTargets(activeDeck, p.x, p.y, 320);
+    for (let i = 0; i < oTargets.length; i++) targets.push(oTargets[i]);
+    if (this.escapes3d) {
+      const eTargets = this.escapes3d.getRaycastTargets(activeDeck, p.x, p.y, 460);
+      for (let i = 0; i < eTargets.length; i++) targets.push(eTargets[i]);
+    }
+    if (targets.length === 0) {
+      if (!applyTopDownAuraFallback()) {
+        engine.setRaycastTarget(null, emptyDbg);
+      }
+      return;
+    }
+
     if (useCenterReticle) {
       this.pointerNdc.set(0, 0);
     } else {
@@ -1760,7 +1716,9 @@ export class GameRenderer {
     this.raycastScratch.length = 0;
     this.raycaster.intersectObjects(targets, false, this.raycastScratch);
     if (this.raycastScratch.length === 0) {
-      engine.setRaycastTarget(null, emptyDbg);
+      if (!applyTopDownAuraFallback()) {
+        engine.setRaycastTarget(null, emptyDbg);
+      }
       return;
     }
 
@@ -1813,30 +1771,65 @@ export class GameRenderer {
       containerId?: string;
     };
     if (!ud.pickKind || !ud.targetId) {
-      engine.setRaycastTarget(null, emptyDbg);
+      if (!applyTopDownAuraFallback()) {
+        engine.setRaycastTarget(null, emptyDbg);
+      }
       return;
     }
 
     const ownerKey = ud.ownerKey ?? `${ud.pickKind}:${ud.targetId}`;
 
-    // Check 3D occlusion against walls, ceilings, closed doors, props, and furniture
-    const occluders: THREE.Object3D[] = [
-      ...this.structure3d.getRaycastOccluders(activeDeck),
-      ...this.objects3d.getRaycastOccluders(activeDeck),
-      ...(this.escapes3d ? this.escapes3d.getRaycastOccluders(activeDeck) : []),
-    ];
+    // Check 3D occlusion against walls, wall caps, ceilings (via exact 3D DDA) + dynamic doors/props/furniture
+    const occluders = this.rayOcclScratch;
+    occluders.length = 0;
+    const sOcc = this.structure3d.getRaycastOccluders(activeDeck, p.x, p.y, 360);
+    for (let i = 0; i < sOcc.length; i++) occluders.push(sOcc[i]);
+    const oOcc = this.objects3d.getRaycastOccluders(activeDeck, p.x, p.y, 360);
+    for (let i = 0; i < oOcc.length; i++) occluders.push(oOcc[i]);
+    if (this.escapes3d) {
+      const eOcc = this.escapes3d.getRaycastOccluders(activeDeck, p.x, p.y, 460);
+      for (let i = 0; i < eOcc.length; i++) occluders.push(eOcc[i]);
+    }
+
     this.raycastOccScratch.length = 0;
     if (occluders.length > 0) {
       this.raycaster.intersectObjects(occluders, false, this.raycastOccScratch);
     }
 
-    let occHit: THREE.Intersection | null = null;
+    let dynOccHit: THREE.Intersection | null = null;
     for (let i = 0; i < this.raycastOccScratch.length; i++) {
       const candidate = this.raycastOccScratch[i];
       const occKey = candidate.object.userData?.occluderOwnerKey as string | undefined;
       if (occKey && occKey === ownerKey) continue;
-      occHit = candidate;
+      dynOccHit = candidate;
       break;
+    }
+
+    const ray = this.raycaster.ray;
+    const gridOccHit = traceGrid3DOcclusion(
+      engine.map,
+      activeDeck,
+      this.isCeilingsVisible(engine),
+      ray.origin.x,
+      -ray.origin.y,
+      ray.origin.z,
+      ray.direction.x,
+      -ray.direction.y,
+      ray.direction.z,
+      chosen.distance + 2,
+      this.upStairTileSet,
+      this.gridOccScratch
+    );
+
+    let bestOccDist: number | null = null;
+    let bestOccKey: string | null = null;
+    if (dynOccHit && (!gridOccHit || dynOccHit.distance <= gridOccHit.t)) {
+      bestOccDist = dynOccHit.distance;
+      bestOccKey =
+        (dynOccHit.object.userData?.occluderOwnerKey as string | undefined) ?? 'OCCLUDER';
+    } else if (gridOccHit) {
+      bestOccDist = gridOccHit.t;
+      bestOccKey = gridOccHit.ownerKey;
     }
 
     const ts = engine.map.tileSize;
@@ -1848,16 +1841,20 @@ export class GameRenderer {
     if (ud.pickKind === 'DOOR') {
       const door = engine.map.doors.find((d) => d.id === ud.targetId);
       if (!door || door.isBroken) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = (door.tx + 0.5) * ts;
       entityY = (door.ty + 0.5) * ts;
-      maxReach = 70;
+      maxReach = 74;
     } else if (ud.pickKind === 'STAIRWELL') {
       const st = engine.map.stairwells.find((s) => s.id === ud.targetId);
       if (!st) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = st.x;
@@ -1866,7 +1863,9 @@ export class GameRenderer {
     } else if (ud.pickKind === 'FUSE_SOCKET') {
       const fs = engine.map.fuseSockets.find((f) => f.id === ud.targetId);
       if (!fs) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = fs.x;
@@ -1875,7 +1874,9 @@ export class GameRenderer {
     } else if (ud.pickKind === 'LIGHT_SWITCH') {
       const sw = engine.map.lightSwitches.find((s) => s.id === ud.targetId);
       if (!sw) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = sw.x;
@@ -1885,7 +1886,9 @@ export class GameRenderer {
       const wpId = Number(ud.targetId);
       const wp = engine.worldPickups.find((w) => w.id === wpId);
       if (!wp) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = wp.x;
@@ -1895,7 +1898,9 @@ export class GameRenderer {
     } else if (ud.pickKind === 'HIDING') {
       const hs = engine.map.hidingSpots.find((h) => h.id === ud.targetId);
       if (!hs) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = hs.x;
@@ -1904,7 +1909,9 @@ export class GameRenderer {
     } else if (ud.pickKind === 'PAPER_MAP') {
       const pm = engine.map.paperMaps.find((m) => m.id === ud.targetId);
       if (!pm) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = pm.x;
@@ -1913,7 +1920,9 @@ export class GameRenderer {
     } else if (ud.pickKind === 'CONTAINER' || ud.pickKind === 'CONTAINER_ITEM') {
       const cont = engine.map.containers.find((c) => c.id === ud.targetId);
       if (!cont) {
-        engine.setRaycastTarget(null, emptyDbg);
+        if (!applyTopDownAuraFallback()) {
+          engine.setRaycastTarget(null, emptyDbg);
+        }
         return;
       }
       entityX = cont.x;
@@ -1923,20 +1932,20 @@ export class GameRenderer {
     } else if (ud.pickKind === 'ESCAPE_LIFEBOAT') {
       entityX = engine.map.lifeboatPos.x;
       entityY = engine.map.lifeboatPos.y;
-      maxReach = 76;
+      maxReach = 84;
     } else if (ud.pickKind === 'ESCAPE_HELI') {
       entityX = engine.map.heliPos.x;
       entityY = engine.map.heliPos.y;
-      maxReach = 82;
+      maxReach = 88;
     } else if (ud.pickKind === 'ESCAPE_SUBMARINE') {
       if (ud.subTarget === 'LEVER') {
         entityX = engine.map.submarinePos.leverX;
         entityY = engine.map.submarinePos.leverY;
-        maxReach = 78;
+        maxReach = 84;
       } else {
         entityX = engine.map.submarinePos.x;
         entityY = engine.map.submarinePos.y;
-        maxReach = 96;
+        maxReach = 98;
       }
     }
 
@@ -1946,10 +1955,13 @@ export class GameRenderer {
     }
     const inReach = dist2d <= maxReach;
     const hasLos2d = hasLineOfSightToEntity(engine.map, engine.doorsByTile, p.x, p.y, entityX, entityY);
-    const occTolerance = ud.pickKind === 'DOOR' || ud.pickKind === 'LIGHT_SWITCH' || ud.pickKind === 'FUSE_SOCKET' ? 1.2 : 0.6;
-    const occluded3d = occHit !== null && occHit.distance + occTolerance < chosen.distance;
+    const occTolerance =
+      ud.pickKind === 'DOOR' || ud.pickKind === 'LIGHT_SWITCH' || ud.pickKind === 'FUSE_SOCKET'
+        ? 1.2
+        : 0.6;
+    const occluded3d = bestOccDist !== null && bestOccDist + occTolerance < chosen.distance;
     const blockedBy = occluded3d
-      ? ((occHit!.object.userData?.occluderOwnerKey as string | undefined) ?? 'OCCLUDER')
+      ? (bestOccKey ?? 'OCCLUDER')
       : !hasLos2d
         ? '2D_LOS'
         : dist2d > 260
@@ -1964,12 +1976,19 @@ export class GameRenderer {
       hasLos: hasLos2d && !occluded3d,
       blockedBy,
       hitDist: chosen.distance,
-      occDist: occHit ? occHit.distance : null,
+      occDist: bestOccDist,
       hitZ: chosen.point.z,
       dist2d,
     };
 
-    if (occluded3d || !hasLos2d || dist2d > 260) {
+    const validCursorHit = !occluded3d && hasLos2d && dist2d <= 260;
+    if (!validCursorHit || !inReach) {
+      if (applyTopDownAuraFallback()) {
+        return;
+      }
+    }
+
+    if (!validCursorHit) {
       engine.setRaycastTarget(null, dbgInfo);
       return;
     }
@@ -1996,6 +2015,7 @@ export class GameRenderer {
         hitZ: chosen.point.z,
         hitDist: chosen.distance,
         item,
+        fromCursorRaycast: true,
       },
       dbgInfo
     );
@@ -2099,7 +2119,7 @@ export class GameRenderer {
       bloomActive && this.bloomATarget ? this.bloomATarget.texture : this.emptyBlackTex;
     bundle.uBloomIntensity.value =
       inspectionBypass || !bloomActive ? 0 : gfx.bloomIntensity;
-    bundle.uExposure.value = inspectionBypass ? 1.0 : 1.06;
+    bundle.uExposure.value = inspectionBypass ? 1.0 : 1.42;
     bundle.uToneMappingMode.value = inspectionBypass
       ? 1
       : this.toneMapToIndex(gfx.toneMapping);
@@ -2117,7 +2137,213 @@ export class GameRenderer {
     bundle.uHdrPeakRatio.value = hdrOn
       ? Math.max(1.0, gfx.hdrPeakNits / Math.max(80, gfx.hdrPaperWhiteNits))
       : 1.0;
-    bundle.uBypassLosBloomGate.value = inspectionBypass ? 1 : 0;
+    bundle.uBypassMask.value = inspectionBypass ? 1 : 0;
+  }
+
+  private renderModeToIndex(renderMode: DebugRenderMode): number {
+    switch (renderMode) {
+      case 'FULLBRIGHT':
+        return 1;
+      case 'LOS_ONLY':
+        return 2;
+      case 'LOS_MASK':
+        return 3;
+      case 'LIGHT_MASK':
+        return 4;
+      default:
+        return 0;
+    }
+  }
+
+  private syncShipLightingUniforms(
+    engine: MonstrumGameEngine,
+    renderDeck: ShipDeck,
+    renderMode: DebugRenderMode,
+    timeSec: number,
+    width: number,
+    height: number,
+    zoom: number,
+    isFirstPerson: boolean,
+    eyeDx: number,
+    eyeDy: number,
+    eyeDz: number,
+    eyeZ: number,
+    moonActive: boolean,
+    incomingStairId: string | null,
+    overridePos?: { x: number; y: number }
+  ): void {
+    if (!this.occGrid || !this.lightPacker) return;
+
+    this.occGrid.updateDoors(engine.map.doors);
+
+    const u = this.shipUniforms;
+    const p = engine.player;
+    const ts = engine.map.tileSize;
+    const bounds = engine.map.deckBounds[renderDeck];
+    const gfx = this.graphicsSettings;
+    const dbg = engine.debugConfig;
+    const debugActive = dbg.enabled;
+
+    u.uRenderMode.value = this.renderModeToIndex(renderMode);
+    u.uTime.value = timeSec;
+    u.uMapGridSize.value.set(engine.map.width, engine.map.height, ts, ts * WALL_HEIGHT_RATIO);
+    u.uDeckYBounds.value.set(bounds.y1 * ts, (bounds.y2 + 1) * ts);
+    u.uMoonActive.value = moonActive ? 1 : 0;
+    u.uAoStrength.value =
+      gfx.aoQuality === 'OFF' ? 0 : gfx.aoQuality === 'LOW' ? 0.5 : 1.0;
+
+    if (overridePos) {
+      // Stair peek portal destination view (unrestricted 360 sight around destination landing)
+      u.uEyeOrigin.value.set(overridePos.x, overridePos.y);
+      u.uEyeDir3.value.set(1, 0, -0.15).normalize();
+      u.uEyeZ.value = 34;
+      u.uMaxSightDist.value = 640;
+      u.uAmbientRadius.value = 215;
+      u.uHiddenInside.value = 0;
+      u.uVentConeActive.value = 0;
+      u.uPeekActive.value = 0;
+      u.uPlayerFlashOn.value = 0;
+      u.uPlayerGlowActive.value = 0;
+
+      const lights = collectShipLights({
+        map: engine.map,
+        renderDeck,
+        camX: overridePos.x,
+        camY: overridePos.y,
+        timeSec,
+        poweredDecks: engine.poweredDecks,
+        roomFixturesCache: this.roomFixturesCache,
+        brute: engine.brute,
+        incomingStairId,
+        droppedLights: engine.droppedLights,
+        escape: engine.escape,
+        doorPeekLight: null,
+        overrideRadius: 720,
+      });
+      u.uLightCount.value = this.lightPacker.pack(lights, overridePos.x, overridePos.y);
+      u.occTexNode.value = this.occGrid.texture;
+      u.lightTexNode.value = this.lightPacker.texture;
+      return;
+    }
+
+    // Main render view
+    u.uEyeOrigin.value.set(p.x, p.y);
+    u.uEyeZ.value = eyeZ;
+    if (isFirstPerson) {
+      u.uEyeDir3.value.set(eyeDx, eyeDy, eyeDz).normalize();
+    } else {
+      u.uEyeDir3.value.set(Math.cos(p.angle), -Math.sin(p.angle), -0.1).normalize();
+    }
+
+    u.uMaxSightDist.value = isFirstPerson ? 1480 : Math.max(width, height) / zoom + 280;
+    u.uAmbientRadius.value = isFirstPerson ? 150 : 140;
+
+    const isHiding = p.hidingSpotId !== null;
+    const isPeekingVent =
+      isHiding && (p.peekingSpotId !== null || (debugActive && dbg.forceVentPeek));
+    u.uHiddenInside.value = isHiding && !isPeekingVent ? 1 : 0;
+
+    if (isPeekingVent) {
+      u.uVentConeActive.value = 1;
+      u.uVentConeDir.value.set(Math.cos(p.angle), Math.sin(p.angle));
+      const halfVentDeg = isFirstPerson ? 56 : 30;
+      u.uVentConeCos.value = Math.cos((halfVentDeg * Math.PI) / 180);
+    } else {
+      u.uVentConeActive.value = 0;
+    }
+
+    // Closed-door keyhole peek beam
+    let doorPeekLight: {
+      x: number;
+      y: number;
+      angle: number;
+      range: number;
+      isLitSide: boolean;
+    } | null = null;
+    if (!isHiding && p.peekingDoorId) {
+      const door = engine.map.doors.find(
+        (d) => d.id === p.peekingDoorId && !d.isOpen && !d.isBroken
+      );
+      if (door) {
+        const isLitSide = engine.isDoorFarSideLit(door, p.x, p.y);
+        if (isLitSide || p.battery > 0) {
+          const dcx = (door.tx + 0.5) * ts;
+          const dcy = (door.ty + 0.5) * ts;
+          const peekAngle = Math.atan2(dcy - p.y, dcx - p.x);
+          const crossSign =
+            door.orientation === 'H' ? Math.sign(dcy - p.y) || 1 : Math.sign(dcx - p.x) || 1;
+          const ox = door.orientation === 'H' ? dcx : dcx + crossSign * 11;
+          const oy = door.orientation === 'H' ? dcy + crossSign * 11 : dcy;
+          const halfDeg = isLitSide ? 28 : 22;
+          const range = isLitSide ? 420 : 440;
+
+          u.uPeekActive.value = 1;
+          u.uPeekOrigin.value.set(ox, oy);
+          u.uPeekDir.value.set(Math.cos(peekAngle), Math.sin(peekAngle));
+          u.uPeekCos.value = Math.cos((halfDeg * Math.PI) / 180);
+          u.uPeekRange.value = range;
+
+          if (!isLitSide) {
+            doorPeekLight = { x: ox, y: oy, angle: peekAngle, range, isLitSide };
+          }
+        } else {
+          u.uPeekActive.value = 0;
+        }
+      } else {
+        u.uPeekActive.value = 0;
+      }
+    } else {
+      u.uPeekActive.value = 0;
+    }
+
+    // Player flashlight
+    if (
+      p.flashlightOn &&
+      p.battery > 0 &&
+      !(isHiding && !isPeekingVent) &&
+      !p.peekingDoorId
+    ) {
+      const flicker = p.battery < 18 && Math.sin(timeSec * 37) > 0.72 ? 0.45 : 1.0;
+      u.uPlayerFlashOn.value = flicker;
+      u.uPlayerFlashRange.value = isFirstPerson ? 650 : 540;
+      u.uPlayerFlashCos.value.set(
+        Math.cos((13 * Math.PI) / 180),
+        Math.cos((34 * Math.PI) / 180)
+      );
+    } else {
+      u.uPlayerFlashOn.value = 0;
+    }
+
+    // Held activated glowstick (lights only when selected slot is lit glowstick)
+    const heldGlowLife = engine.getSelectedGlowstickLife();
+    if (
+      heldGlowLife !== null &&
+      heldGlowLife > 0 &&
+      (!isHiding || isPeekingVent)
+    ) {
+      u.uPlayerGlowActive.value = heldGlowLife < 8 ? 0.35 + 0.65 * (heldGlowLife / 8) : 1.0;
+      u.uPlayerGlowRadius.value = 185;
+    } else {
+      u.uPlayerGlowActive.value = 0;
+    }
+
+    const lights = collectShipLights({
+      map: engine.map,
+      renderDeck,
+      camX: p.x,
+      camY: p.y,
+      timeSec,
+      poweredDecks: engine.poweredDecks,
+      roomFixturesCache: this.roomFixturesCache,
+      brute: engine.brute,
+      incomingStairId,
+      droppedLights: engine.droppedLights,
+      escape: engine.escape,
+      doorPeekLight,
+    });
+    u.uLightCount.value = this.lightPacker.pack(lights, p.x, p.y);
+    u.occTexNode.value = this.occGrid.texture;
+    u.lightTexNode.value = this.lightPacker.texture;
   }
 
   public render(
@@ -2143,8 +2369,12 @@ export class GameRenderer {
     const freeCam = debugActive && dbg.freeCamEnabled;
     const isFirstPerson = !freeCam && engine.viewMode === 'FIRST_PERSON';
     const ceilVis = this.isCeilingsVisible(engine);
-    const shakeX = engine.screenShake > 0 && !freeCam ? (Math.random() - 0.5) * engine.screenShake : 0;
-    const shakeY = engine.screenShake > 0 && !freeCam ? (Math.random() - 0.5) * engine.screenShake : 0;
+    const renderMode: DebugRenderMode = debugActive ? dbg.renderMode : 'NORMAL';
+
+    const shakeX =
+      engine.screenShake > 0 && !freeCam ? (Math.random() - 0.5) * engine.screenShake : 0;
+    const shakeY =
+      engine.screenShake > 0 && !freeCam ? (Math.random() - 0.5) * engine.screenShake : 0;
     const zoom = freeCam
       ? Math.max(0.25, dbg.freeCamZoom * getViewportResolutionScale(width, height))
       : engine.getEffectiveZoom(width, height);
@@ -2163,8 +2393,13 @@ export class GameRenderer {
     let cullHalfW = halfW;
     let cullHalfH = halfH;
     let tiltExpand = 1;
+    let lookDx = Math.cos(engine.player.angle);
+    let lookDy = -Math.sin(engine.player.angle);
+    let lookDz = -0.1;
+    let eyeZ = 34;
     const activeDeck = engine.getCurrentDeck();
-    const renderDeck = debugActive && dbg.debugDeckOverride !== 'AUTO' ? dbg.debugDeckOverride : activeDeck;
+    const renderDeck =
+      debugActive && dbg.debugDeckOverride !== 'AUTO' ? dbg.debugDeckOverride : activeDeck;
 
     if (isFirstPerson) {
       const p = engine.player;
@@ -2179,7 +2414,7 @@ export class GameRenderer {
 
       let eyeX = p.x;
       let eyeY = p.y;
-      const eyeZ =
+      eyeZ =
         engine.fpEyeZ +
         (engine.screenShake > 0 ? (Math.random() - 0.5) * engine.screenShake * 0.16 : 0);
 
@@ -2209,17 +2444,17 @@ export class GameRenderer {
 
       const pitchRadFp = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(engine.fpPitchDeg, -75, 75));
       const cosPitch = Math.cos(pitchRadFp);
-      const lookDx = Math.cos(p.angle) * cosPitch;
-      const lookDy = -Math.sin(p.angle) * cosPitch;
-      const lookDz = Math.sin(pitchRadFp);
+      lookDx = Math.cos(p.angle) * cosPitch;
+      lookDy = -Math.sin(p.angle) * cosPitch;
+      lookDz = Math.sin(pitchRadFp);
 
       this.worldCamera.position.set(eyeX, -eyeY, eyeZ);
       this.worldCamera.up.set(0, 0, 1);
       this.worldCamera.lookAt(eyeX + lookDx * 120, -eyeY + lookDy * 120, eyeZ + lookDz * 120);
       this.worldCamera.updateProjectionMatrix();
 
-      cullHalfW = renderDeck === 'DECK_3' ? 1900 : 1050;
-      cullHalfH = renderDeck === 'DECK_3' ? 1900 : 1050;
+      cullHalfW = 2600;
+      cullHalfH = 2600;
     } else {
       const fovDeg = THREE.MathUtils.clamp(debugActive ? dbg.cameraFovDeg : baseFov, 25, 92);
       const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(fovDeg * 0.5));
@@ -2263,20 +2498,17 @@ export class GameRenderer {
     }
 
     const incomingStairId = engine.getBruteIncomingStairDestId();
-
-    const showDeck3Sky = renderDeck === 'DECK_3' && (isFirstPerson || ceilVis);
+    const pCur = engine.player;
+    const nearDeck2ExteriorSky =
+      renderDeck === 'DECK_2' &&
+      (this.isExteriorPos(engine.map, 'DECK_2', pCur.x, pCur.y) ||
+        Math.hypot(pCur.x - engine.map.lifeboatPos.x, pCur.y - engine.map.lifeboatPos.y) <= 780);
+    const moonActive = renderDeck === 'DECK_3' || nearDeck2ExteriorSky;
+    const showExteriorSky = moonActive && (isFirstPerson || ceilVis);
     const skyZ = isFirstPerson ? camZ : 0;
     if (this.skyDomeMesh) {
-      this.skyDomeMesh.visible = showDeck3Sky;
+      this.skyDomeMesh.visible = showExteriorSky;
       this.skyDomeMesh.position.set(camWorldX, -camWorldY, skyZ);
-    }
-    if (this.skyLosMesh) {
-      this.skyLosMesh.visible = showDeck3Sky;
-      this.skyLosMesh.position.set(camWorldX, -camWorldY, skyZ);
-    }
-    if (this.skyMaskMesh) {
-      this.skyMaskMesh.visible = showDeck3Sky;
-      this.skyMaskMesh.position.set(camWorldX, -camWorldY, skyZ);
     }
 
     const peekStair =
@@ -2289,28 +2521,26 @@ export class GameRenderer {
       ? engine.map.stairwells.find((s) => s.id === peekStair.targetStairId)
       : undefined;
 
-    const renderDeckPowered = engine.poweredDecks[renderDeck];
-    if (renderDeckPowered) {
-      this.ensureDeckPoweredLightmap(engine, renderDeck, ceilVis);
-    }
-
-    // Precompute raycasted lighting polygons (skipped on renderDeck when pre-baked by Master Fuse!)
-    const litRoomPolys = this.computeLitRoomPolygons(
+    // Update GPU TSL occlusion grid + lights + sight uniforms
+    this.syncShipLightingUniforms(
       engine,
-      timeSec,
       renderDeck,
-      camWorldX,
-      camWorldY,
-      cullHalfW,
-      cullHalfH,
-      peekDest,
-      renderDeckPowered,
-      ceilVis
+      renderMode,
+      timeSec,
+      width,
+      height,
+      zoom,
+      isFirstPerson,
+      lookDx,
+      lookDy,
+      lookDz,
+      eyeZ,
+      moonActive,
+      incomingStairId
     );
-    const bruteBeam = this.computeBruteBeamPolygon(engine, timeSec, ceilVis, renderDeck);
-    const stairGlow = this.computeIncomingStairGlow(engine, incomingStairId, timeSec, ceilVis, renderDeck);
-    const doorPeekData = this.computeDoorPeekBeam(engine, ceilVis, renderDeck);
-    const activePeekDoorId = doorPeekData ? engine.player.peekingDoorId : null;
+
+    const activePeekDoorId =
+      pCur.peekingDoorId && pCur.hidingSpotId === null ? pCur.peekingDoorId : null;
 
     this.structure3d?.setDebugVisualOptions(
       debugActive && dbg.wireframeStructure,
@@ -2331,7 +2561,20 @@ export class GameRenderer {
       isFirstPerson
     );
 
-    // 1. Populate & render WORLD SCENE -> sceneTarget
+    // Optional CPU LoS polygon ONLY when debug overlay showPlayerLos is enabled
+    if (debugActive && dbg.showPlayerLos) {
+      this.lastPlayerSightPolys = this.computeDebugPlayerSightPolys(
+        engine,
+        width,
+        height,
+        zoom,
+        isFirstPerson
+      );
+    } else {
+      this.lastPlayerSightPolys = [];
+    }
+
+    // 1. Unified Forward World Pass -> sceneTarget
     this.populateWorldScene(
       engine,
       renderDeck,
@@ -2342,10 +2585,8 @@ export class GameRenderer {
       zoom,
       timeSec,
       incomingStairId,
-      litRoomPolys,
-      bruteBeam,
-      stairGlow,
-      doorPeekData,
+      renderMode,
+      moonActive,
       true,
       cullHalfW,
       cullHalfH,
@@ -2353,75 +2594,31 @@ export class GameRenderer {
       isFirstPerson
     );
 
+    if (!this.isSoftwareGl && this.prewarmedMapRef !== engine.map) {
+      this.prewarmedMapRef = engine.map;
+      const compileAsync = (
+        renderer as unknown as {
+          compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
+        }
+      ).compileAsync;
+      if (typeof compileAsync === 'function') {
+        void compileAsync.call(renderer, this.worldScene, this.worldCamera).catch(() => undefined);
+      }
+    }
+
     renderer.autoClear = true;
     renderer.setClearColor(0x000000, 1);
     renderer.setRenderTarget(this.sceneTarget);
     renderer.render(this.worldScene, this.worldCamera);
 
-    // 2. Populate & render PLAYER LoS MASK -> losTarget
-    const sightPolys = this.computePlayerSightPolys(
-      engine,
-      width,
-      height,
-      zoom,
-      doorPeekData,
-      isFirstPerson,
-      renderDeck
-    );
-    this.lastPlayerSightPolys = sightPolys;
-    this.populateLosScene(
-      sightPolys,
-      engine.player.x,
-      engine.player.y,
-      engine.map.tileSize,
-      ceilVis
-    );
+    // 2. Opaque Vignette / Danger / Steam Fog Composite (sceneTarget -> finalTarget)
+    this.updateVignetteUniforms(engine, timeSec, renderMode);
+    renderer.autoClear = true;
     renderer.setClearColor(0x000000, 1);
-    renderer.setRenderTarget(this.losTarget);
-    renderer.render(this.losScene, this.worldCamera);
-
-    // 3. Populate & render LIGHT MASK -> lightMaskTarget
-    this.populateLightMaskScene(
-      engine,
-      renderDeck,
-      timeSec,
-      litRoomPolys,
-      bruteBeam,
-      stairGlow,
-      doorPeekData,
-      sightPolys,
-      ceilVis,
-      isFirstPerson
-    );
-    renderer.setClearColor(0x000000, 1);
-    renderer.setRenderTarget(this.lightMaskTarget);
-    renderer.render(this.lightMaskScene, this.worldCamera);
-
-    // 4. Composite scene * (los * light) + Wall Contact AO -> finalTarget
-    const renderMode: DebugRenderMode = debugActive ? dbg.renderMode : 'NORMAL';
-    if (this.compositeBundle) {
-      const modeVal =
-        renderMode === 'FULLBRIGHT'
-          ? 1
-          : renderMode === 'LOS_ONLY'
-            ? 2
-            : renderMode === 'LOS_MASK'
-              ? 3
-              : renderMode === 'LIGHT_MASK'
-                ? 4
-                : 0;
-      this.compositeBundle.uMode.value = modeVal;
-      this.compositeBundle.uAoStrength.value =
-        gfx.aoQuality === 'OFF' ? 0 : gfx.aoQuality === 'LOW' ? 0.5 : 1.0;
-      this.compositeBundle.uTexelStep.value.set(
-        1 / Math.max(1, this.targetPixelW),
-        1 / Math.max(1, this.targetPixelH)
-      );
-    }
     renderer.setRenderTarget(this.finalTarget);
-    renderer.render(this.compositeScene, this.ndcCamera);
+    renderer.render(this.vignetteScene, this.ndcCamera);
 
-    // 5. Post-darkness perceptual overlays (switch LEDs, stair beacons, Brute eyes, ripples, halo, debug)
+    // 3. Post-darkness Perceptual Overlays (Switch LEDs, Stair Beacons, Brute Eyes, Ripples, Halo, Debug)
     this.populatePostScene(
       engine,
       renderDeck,
@@ -2434,12 +2631,13 @@ export class GameRenderer {
       incomingStairId,
       cullHalfW,
       cullHalfH,
-      isFirstPerson
+      isFirstPerson,
+      renderMode
     );
     renderer.autoClear = false;
     renderer.render(this.postScene, this.worldCamera);
 
-    // 6. Optional circular stairwell landing peek portal
+    // 4. Optional Circular Stairwell Landing Peek Portal
     this.screenSprites?.beginFrame();
     if (this.portalQuad) this.portalQuad.visible = false;
 
@@ -2455,8 +2653,61 @@ export class GameRenderer {
         height,
         dpr,
         timeSec,
-        litRoomPolys,
-        bruteBeam
+        renderMode,
+        incomingStairId
+      );
+
+      // Restore main deck scene state immediately after portal render
+      this.syncShipLightingUniforms(
+        engine,
+        renderDeck,
+        renderMode,
+        timeSec,
+        width,
+        height,
+        zoom,
+        isFirstPerson,
+        lookDx,
+        lookDy,
+        lookDz,
+        eyeZ,
+        moonActive,
+        incomingStairId
+      );
+      if (this.skyDomeMesh) {
+        this.skyDomeMesh.visible = showExteriorSky;
+        this.skyDomeMesh.position.set(camWorldX, -camWorldY, skyZ);
+      }
+      this.structure3d?.updateForFrame(
+        engine,
+        renderDeck,
+        camWorldX,
+        camWorldY,
+        cullHalfW + 140,
+        cullHalfH + 140,
+        incomingStairId,
+        timeSec,
+        activePeekDoorId,
+        ceilVis,
+        isFirstPerson
+      );
+      this.populateWorldScene(
+        engine,
+        renderDeck,
+        camWorldX,
+        camWorldY,
+        width,
+        height,
+        zoom,
+        timeSec,
+        incomingStairId,
+        renderMode,
+        moonActive,
+        true,
+        cullHalfW,
+        cullHalfH,
+        ceilVis,
+        isFirstPerson
       );
     }
 
@@ -2472,15 +2723,23 @@ export class GameRenderer {
       renderer.render(this.screenOverlayScene, this.screenCamera);
     }
 
-    // 7. Screen vignette & LoS-clipped danger / steam condensation fog (skipped in non-normal debug view modes)
-    if (renderMode === 'NORMAL') {
-      this.updateVignetteUniforms(engine, width, height, timeSec);
+    // 5. First-person Held Activated Glowstick Viewmodel (isolated depth)
+    if (
+      isFirstPerson &&
+      renderMode !== 'LOS_MASK' &&
+      renderMode !== 'LIGHT_MASK' &&
+      engine.player.hidingSpotId === null &&
+      engine.player.peekingDoorId === null &&
+      engine.isSelectedGlowstickLit()
+    ) {
+      this.updateFirstPersonViewmodel(engine, width, height, timeSec);
       renderer.setRenderTarget(this.finalTarget);
       renderer.autoClear = false;
-      renderer.render(this.vignetteScene, this.ndcCamera);
+      renderer.clearDepth();
+      renderer.render(this.viewmodelScene, this.viewmodelCamera);
     }
 
-    // 8. Half-Float Bloom Extraction & Separable Gaussian Blur (quarter resolution)
+    // 6. Half-Float Bloom Extraction & Separable Gaussian Blur
     const bloomActive =
       renderMode === 'NORMAL' && gfx.bloomEnabled && gfx.bloomIntensity > 0.005;
     if (
@@ -2503,7 +2762,7 @@ export class GameRenderer {
       renderer.render(this.bloomBlurVScene, this.ndcCamera);
     }
 
-    // 9. Color Grade + ACES/Neutral/Reinhard Tone Mapping + HDR1000 Peak/PaperWhite + Film Grain -> canvas (null)
+    // 7. Color Grade + Tone Mapping + HDR + Film Grain -> Canvas
     const hdrActive = isHdrOutputActive(gfx, this.hdrCapabilities, this.isWebGPU);
     if (this.screenBlitBundle) {
       this.syncPostUniforms(this.screenBlitBundle, timeSec, renderMode, bloomActive, hdrActive);
@@ -2533,10 +2792,8 @@ export class GameRenderer {
     zoom: number,
     timeSec: number,
     incomingStairId: string | null,
-    litRoomPolys: RayLightPoly[],
-    bruteBeam: BruteBeamData | null,
-    stairGlow: StairGlowData | null,
-    doorPeekData: DoorPeekBeamData | null,
+    renderMode: DebugRenderMode,
+    moonActive: boolean,
     includePlayer: boolean,
     cullHalfW?: number,
     cullHalfH?: number,
@@ -2544,34 +2801,27 @@ export class GameRenderer {
     isFirstPerson = false
   ): void {
     const sp = this.sprites!;
-    const ws = this.worldSprites!;
-    const swf = this.staticWarmFans!;
-    const wf = this.worldWarmFans!;
+    const ws = this.worldSpriteBatch!;
 
     ws.beginFrame();
-    swf.beginFrame();
-    wf.beginFrame();
     this.wakeLines!.beginFrame();
-    this.worldLinesDark!.beginFrame();
-    this.worldLinesSteel!.beginFrame();
-    this.worldLinesLight!.beginFrame();
-    this.worldLinesTeal!.beginFrame();
 
     this.setDeckChunksVisible(renderDeck);
-    const poweredDeckVisible =
-      renderDeck === this.bakedLightDeck && engine.poweredDecks[renderDeck];
-    if (this.deckWarmQuad) {
-      this.deckWarmQuad.visible = poweredDeckVisible;
-    }
-    this.poweredWarmWallFans?.setVisible(poweredDeckVisible);
 
     const ts = engine.map.tileSize;
     const halfW = (cullHalfW ?? width / (2 * zoom)) + 140;
     const halfH = (cullHalfH ?? height / (2 * zoom)) + 140;
 
-    // Hull-hugging sea-foam wake on active deck (follows curved Deck 3 bow/stern/chamfer normals)
-    if (this.bakedShip) {
+    // Hull-hugging sea-foam wake (LoS-gated so LineBasicMaterial never leaks through walls or masks)
+    const allowWake =
+      renderMode !== 'LOS_MASK' &&
+      renderMode !== 'LIGHT_MASK' &&
+      (renderMode === 'FULLBRIGHT' ||
+        (moonActive &&
+          !(engine.player.hidingSpotId !== null && engine.player.peekingSpotId === null)));
+    if (this.bakedShip && allowWake) {
       const bounds = engine.map.deckBounds[renderDeck];
+      const p = engine.player;
       if (
         camY + halfH >= bounds.y1 * ts - 40 &&
         camY - halfH <= (bounds.y2 + 1) * ts + 40
@@ -2593,6 +2843,12 @@ export class GameRenderer {
           const wave = Math.sin(timeSec * 1.8 + we.phase) * 2.5;
           const midX = (we.x1 + we.x2) * 0.5 + we.nx * (we.midYOffset - wave);
           const midY = (we.y1 + we.y2) * 0.5 + we.ny * (we.midYOffset - wave);
+          if (
+            renderMode !== 'FULLBRIGHT' &&
+            !hasLineOfSight(engine.map, engine.doorsByTile, p.x, p.y, midX, midY)
+          ) {
+            continue;
+          }
           const sx1 = we.x1 + we.nx * wave;
           const sy1 = we.y1 + we.ny * wave;
           const sx2 = we.x2 + we.nx * wave;
@@ -2603,7 +2859,7 @@ export class GameRenderer {
       }
     }
 
-    // 3D Articulated Escape Routes (Helideck Chopper, Lifeboat Davit, Submarine Moonpool & Floodgate Lever)
+    // 3D Articulated Escape Routes
     this.escapes3d?.updateForFrame(
       engine,
       renderDeck,
@@ -2614,7 +2870,7 @@ export class GameRenderer {
       timeSec
     );
 
-    // 3D Objects (Containers + revealed items, Hiding Spots, Paper Maps, Fuse Controls, Switches, Steam Pipes, Pickups, Props)
+    // 3D Objects
     this.objects3d?.updateForFrame(
       engine,
       renderDeck,
@@ -2626,8 +2882,8 @@ export class GameRenderer {
       includePlayer ? engine.raycastTarget : null
     );
 
-    // Stairwells are 3D recessed/ascending assemblies in ShipStructure3D; preserve incoming floor warning aura in Top-Down
-    if (incomingStairId && !isFirstPerson) {
+    // Incoming Brute Stairwell warning aura in Top-Down
+    if (incomingStairId && !isFirstPerson && renderMode === 'NORMAL') {
       for (const st of engine.map.stairwells) {
         if (st.deck !== renderDeck || st.id !== incomingStairId) continue;
         if (Math.abs(st.x - camX) > halfW || Math.abs(st.y - camY) > halfH) continue;
@@ -2642,789 +2898,106 @@ export class GameRenderer {
       }
     }
 
-    // Steam Pipe warning telegraph glow (3D nozzles & volumetric plumes are in ShipObjects3D)
-    for (const pipe of engine.map.steamPipes) {
-      if (pipe.deck !== renderDeck || pipe.warningTimer <= 0) continue;
-      if (Math.abs(pipe.x - camX) > halfW + 100 || Math.abs(pipe.y - camY) > halfH + 100) {
-        continue;
+    // Steam Pipe warning telegraph glow
+    if (renderMode === 'NORMAL' || renderMode === 'FULLBRIGHT') {
+      for (const pipe of engine.map.steamPipes) {
+        if (pipe.deck !== renderDeck || pipe.warningTimer <= 0) continue;
+        if (Math.abs(pipe.x - camX) > halfW + 100 || Math.abs(pipe.y - camY) > halfH + 100) {
+          continue;
+        }
+        const wallCx = (pipe.wallTx + 0.5) * ts;
+        const wallCy = (pipe.wallTy + 0.5) * ts;
+        const edgeX = wallCx + pipe.dirX * (ts * 0.48);
+        const edgeY = wallCy + pipe.dirY * (ts * 0.48);
+        const wPulse = 0.35 + 0.25 * Math.sin(timeSec * 24);
+        ws.place(sp.softDisc, edgeX + pipe.dirX * 10, edgeY + pipe.dirY * 10, {
+          scaleX: 52 / sp.softDisc.w,
+          scaleY: 52 / sp.softDisc.h,
+          tint: 0xfde047,
+          opacity: wPulse,
+          renderOrder: 7,
+        });
       }
-      const wallCx = (pipe.wallTx + 0.5) * ts;
-      const wallCy = (pipe.wallTy + 0.5) * ts;
-      const edgeX = wallCx + pipe.dirX * (ts * 0.48);
-      const edgeY = wallCy + pipe.dirY * (ts * 0.48);
-      const wPulse = 0.35 + 0.25 * Math.sin(timeSec * 24);
-      ws.place(sp.softDisc, edgeX + pipe.dirX * 10, edgeY + pipe.dirY * 10, {
-        scaleX: 52 / sp.softDisc.w,
-        scaleY: 52 / sp.softDisc.h,
-        tint: 0xfde047,
-        opacity: wPulse,
-        renderOrder: 7,
-      });
     }
 
-    // Particles (filtered to renderDeck bounds)
-    const bounds = engine.map.deckBounds[renderDeck];
-    const deckMinY = bounds.y1 * ts;
-    const deckMaxY = (bounds.y2 + 1) * ts;
-    const camQ = isFirstPerson ? this.worldCamera.quaternion : undefined;
-    for (const pt of engine.particles) {
-      if (pt.y < deckMinY || pt.y > deckMaxY) continue;
-      if (Math.abs(pt.x - camX) > halfW || Math.abs(pt.y - camY) > halfH) continue;
-      const alpha = Math.max(0, pt.life / pt.maxLife);
-      this.setColorFromCss(this.tmpColor, pt.color);
-      ws.place(sp.softDisc, pt.x, pt.y, {
-        z: isFirstPerson ? 10 : undefined,
-        billboardQuaternion: camQ,
-        scaleX: (pt.size * 2.2) / sp.softDisc.w,
-        scaleY: (pt.size * 2.2) / sp.softDisc.h,
-        tint: this.tmpColor.getHex(),
-        opacity: alpha,
-        renderOrder: 11,
-      });
+    // Particles (filtered to renderDeck bounds, TSL DDA-occluded)
+    if (renderMode !== 'LOS_MASK' && renderMode !== 'LIGHT_MASK') {
+      const bounds = engine.map.deckBounds[renderDeck];
+      const deckMinY = bounds.y1 * ts;
+      const deckMaxY = (bounds.y2 + 1) * ts;
+      const camQ = isFirstPerson ? this.worldCamera.quaternion : undefined;
+      for (const pt of engine.particles) {
+        if (pt.y < deckMinY || pt.y > deckMaxY) continue;
+        if (Math.abs(pt.x - camX) > halfW || Math.abs(pt.y - camY) > halfH) continue;
+        const alpha = Math.max(0, pt.life / pt.maxLife);
+        this.setColorFromCss(this.tmpColor, pt.color);
+        ws.place(sp.softDisc, pt.x, pt.y, {
+          z: isFirstPerson ? 10 : undefined,
+          billboardQuaternion: camQ,
+          scaleX: (pt.size * 2.2) / sp.softDisc.w,
+          scaleY: (pt.size * 2.2) / sp.softDisc.h,
+          tint: this.tmpColor.getHex(),
+          opacity: alpha,
+          renderOrder: 11,
+        });
+      }
     }
 
-    // Subtle glowing overhead fixture discs inside illuminated rooms/corridors (clipped strictly by LoS composite)
-    const fixtureZ = ceilingsVisible ? ts * WALL_HEIGHT_RATIO - 0.6 : 38;
-    for (const lp of litRoomPolys) {
-      if (lp.poly.length < 3 || lp.deck !== renderDeck || lp.intensity < 0.08) continue;
-      ws.place(sp.softDisc, lp.x, lp.y, {
-        z: fixtureZ,
-        scaleX: 20 / sp.softDisc.w,
-        scaleY: 20 / sp.softDisc.h,
-        tint: lp.sputterAmount > 0.35 ? 0xe2e8f0 : 0xfff3d1,
-        opacity: 0.42 * Math.min(1, lp.intensity),
-        renderOrder: 18,
-      });
+    // Glowing overhead fixture discs inside illuminated rooms (TSL DDA-occluded)
+    if (renderMode === 'NORMAL' || renderMode === 'FULLBRIGHT') {
+      const fixtureZ = ceilingsVisible ? ts * WALL_HEIGHT_RATIO - 0.12 : 38;
+      const fixtureSize = isFirstPerson ? 17 : 20;
+      const deckPowered = engine.poweredDecks[renderDeck];
+      for (const sw of engine.map.lightSwitches) {
+        if (!sw.isOn) continue;
+        const swDeck = engine.map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2';
+        if (swDeck !== renderDeck) continue;
+        const bruteDist = Math.hypot(engine.brute.x - sw.x, engine.brute.y - sw.y);
+        const flk = deckPowered
+          ? { intensity: 1, sputterAmount: 0 }
+          : getRoomLightFlicker(sw.id, timeSec, bruteDist);
+        if (flk.intensity < 0.08) continue;
+        const fixtures = this.roomFixturesCache.get(sw.id) ?? [{ x: sw.x, y: sw.y, range: 360 }];
+        for (const fx of fixtures) {
+          if (Math.abs(fx.x - camX) > halfW || Math.abs(fx.y - camY) > halfH) continue;
+          ws.place(sp.softDisc, fx.x, fx.y, {
+            z: fixtureZ,
+            scaleX: fixtureSize / sp.softDisc.w,
+            scaleY: fixtureSize / sp.softDisc.h,
+            tint: flk.sputterAmount > 0.35 ? 0xe2e8f0 : 0xfff3d1,
+            opacity: (isFirstPerson ? 0.34 : 0.42) * Math.min(1, flk.intensity),
+            renderOrder: 18,
+          });
+        }
+      }
     }
 
     // 3D Articulated Player & Brute Characters
     this.characters3d?.updateForFrame(engine, renderDeck, timeSec, includePlayer);
 
-    // Warm Lighting Tints (wall-blocked visibility fans)
-    this.populateWarmLightingTints(
-      engine,
-      renderDeck,
-      litRoomPolys,
-      bruteBeam,
-      stairGlow,
-      doorPeekData,
-      timeSec,
-      ceilingsVisible,
-      isFirstPerson
-    );
-
     ws.endFrame();
-    swf.endFrame();
-    wf.endFrame();
     this.wakeLines!.endFrame();
-    this.worldLinesDark!.endFrame();
-    this.worldLinesSteel!.endFrame();
-    this.worldLinesLight!.endFrame();
-    this.worldLinesTeal!.endFrame();
   }
 
-  private ensureDeckPoweredLightmap(
-    engine: MonstrumGameEngine,
-    deck: ShipDeck,
-    ceilingsVisible = false
-  ): void {
-    const renderer = this.renderer;
-    const warmFans = this.deckBakeWarmFans;
-    const maskFans = this.deckBakeMaskFans;
-    if (!renderer || !warmFans || !maskFans) return;
-
-    const map = engine.map;
-    const bounds = map.deckBounds[deck];
-    let h1 = 2166136261;
-    let h2 = 0x9e3779b9;
-    for (let i = 0; i < map.doors.length; i++) {
-      const d = map.doors[i];
-      if (d.ty < bounds.y1 || d.ty > bounds.y2) continue;
-      const code = d.isBroken ? 2 : d.openProgress > 0.35 ? 1 : 0;
-      const token = ((i + 1) << 2) | code;
-      h1 = Math.imul(h1 ^ token, 16777619);
-      h2 = Math.imul(h2 ^ (token + i * 31), 2246822519);
-    }
-
-    if (
-      this.bakedLightMapRef === map &&
-      this.bakedLightDeck === deck &&
-      this.bakedLightDoorHash1 === h1 &&
-      this.bakedLightDoorHash2 === h2 &&
-      this.bakedLightCeilingsVisible === ceilingsVisible &&
-      this.deckWarmTarget &&
-      this.deckMaskTarget
-    ) {
-      return;
-    }
-
-    const ts = map.tileSize;
-    const worldW = map.width * ts;
-    const yMin = bounds.y1 * ts;
-    const yMax = (bounds.y2 + 1) * ts;
-    const worldH = yMax - yMin;
-    const bakeScale = 0.5;
-    const pw = Math.max(64, Math.round(worldW * bakeScale));
-    const ph = Math.max(64, Math.round(worldH * bakeScale));
-
-    if (!this.deckWarmTarget || !this.deckMaskTarget || this.deckWarmPixelW !== pw || this.deckWarmPixelH !== ph) {
-      this.deckWarmPixelW = pw;
-      this.deckWarmPixelH = ph;
-      this.deckWarmTarget?.dispose();
-      this.deckMaskTarget?.dispose();
-      this.deckWarmTarget = this.createRt(pw, ph, THREE.HalfFloatType);
-      this.deckMaskTarget = this.createRt(pw, ph, THREE.HalfFloatType);
-
-      if (!this.deckWarmQuad) {
-        const wb = createBakedLightmapQuadMaterial(this.deckWarmTarget.texture, true, true);
-        this.deckWarmMat = wb.material;
-        this.deckWarmTexNode = wb.texNode;
-        this.deckWarmQuad = new THREE.Mesh(this.unitQuadGeom, wb.material);
-        this.deckWarmQuad.frustumCulled = false;
-        this.deckWarmQuad.renderOrder = 19;
-        this.deckWarmQuad.visible = false;
-        this.worldScene.add(this.deckWarmQuad);
-      } else if (this.deckWarmTexNode) {
-        this.deckWarmTexNode.value = this.deckWarmTarget.texture;
-      }
-
-      if (!this.deckMaskQuad) {
-        const mb = createBakedLightmapQuadMaterial(this.deckMaskTarget.texture, false, true);
-        this.deckMaskMat = mb.material;
-        this.deckMaskTexNode = mb.texNode;
-        this.deckMaskQuad = new THREE.Mesh(this.unitQuadGeom, mb.material);
-        this.deckMaskQuad.frustumCulled = false;
-        this.deckMaskQuad.renderOrder = 1;
-        this.deckMaskQuad.visible = false;
-        this.lightMaskScene.add(this.deckMaskQuad);
-      } else if (this.deckMaskTexNode) {
-        this.deckMaskTexNode.value = this.deckMaskTarget.texture;
-      }
-    }
-
-    this.deckBakeCamera.left = 0;
-    this.deckBakeCamera.right = worldW;
-    this.deckBakeCamera.top = -yMin;
-    this.deckBakeCamera.bottom = -yMax;
-    this.deckBakeCamera.position.set(0, 0, 100);
-    this.deckBakeCamera.updateProjectionMatrix();
-
-    const maskOpts = this.getMaskCurtainOpts(ts, false);
-    const warmOpts = this.getWarmCurtainOpts(ts, false);
-    const curtainCapZ =
-      ceilingsVisible && deck !== 'DECK_3' ? ts * WALL_HEIGHT_RATIO - 0.16 : undefined;
-
-    warmFans.beginFrame();
-    maskFans.beginFrame();
-    this.poweredWarmWallFans?.beginFrame();
-    this.poweredMaskWallFans?.beginFrame();
-
-    for (const sw of map.lightSwitches) {
-      const swDeck = map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2';
-      if (swDeck !== deck || !sw.isOn) continue;
-      const fixtures = this.roomFixturesCache.get(sw.id) ?? [{ x: sw.x, y: sw.y, range: 360 }];
-      for (let i = 0; i < fixtures.length; i++) {
-        const fx = fixtures[i];
-        const cached = this.lightPolyCache.getOrCompute(
-          `sw:${sw.id}:${i}`,
-          map,
-          engine.doorsByTile,
-          fx.x,
-          fx.y,
-          fx.range,
-          56,
-          maskOpts,
-          warmOpts,
-          curtainCapZ
-        );
-        if (cached.poly.length < 3) continue;
-        warmFans.addFan(
-          cached.warmFan ?? cached.fan,
-          14,
-          fx.range,
-          0.55,
-          0xfef0c7,
-          0.145,
-          0xfde09b,
-          0.085,
-          0xfde09b,
-          0
-        );
-        this.addMaskFan(maskFans, cached.fan, 20, fx.range, 0.65, 0.96, 0.78);
-        if (cached.warmCurtainFan && this.poweredWarmWallFans) {
-          this.poweredWarmWallFans.addFan(
-            cached.warmCurtainFan,
-            14,
-            fx.range,
-            0.55,
-            0xfef0c7,
-            0.145,
-            0xfde09b,
-            0.085,
-            0xfde09b,
-            0
-          );
-        }
-        if (cached.curtainFan && this.poweredMaskWallFans) {
-          this.addMaskFan(this.poweredMaskWallFans, cached.curtainFan, 20, fx.range, 0.65, 0.96, 0.78);
-        }
-      }
-    }
-
-    for (let i = 0; i < map.corridorLights.length; i++) {
-      const cl = map.corridorLights[i];
-      if (cl.deck !== deck) continue;
-      const cached = this.lightPolyCache.getOrCompute(
-        `cl:${cl.deck}:${i}`,
-        map,
-        engine.doorsByTile,
-        cl.x,
-        cl.y,
-        cl.range,
-        36,
-        maskOpts,
-        warmOpts,
-        curtainCapZ
-      );
-      if (cached.poly.length < 3) continue;
-      warmFans.addFan(
-        cached.warmFan ?? cached.fan,
-        14,
-        cl.range,
-        0.55,
-        0xfef0c7,
-        0.145 * 0.94,
-        0xfde09b,
-        0.085 * 0.94,
-        0xfde09b,
-        0
-      );
-      this.addMaskFan(maskFans, cached.fan, 20, cl.range, 0.65, 0.96 * 0.94, 0.78 * 0.94);
-      if (cached.warmCurtainFan && this.poweredWarmWallFans) {
-        this.poweredWarmWallFans.addFan(
-          cached.warmCurtainFan,
-          14,
-          cl.range,
-          0.55,
-          0xfef0c7,
-          0.145 * 0.94,
-          0xfde09b,
-          0.085 * 0.94,
-          0xfde09b,
-          0
-        );
-      }
-      if (cached.curtainFan && this.poweredMaskWallFans) {
-        this.addMaskFan(
-          this.poweredMaskWallFans,
-          cached.curtainFan,
-          20,
-          cl.range,
-          0.65,
-          0.96 * 0.94,
-          0.78 * 0.94
-        );
-      }
-    }
-
-    warmFans.endFrame();
-    maskFans.endFrame();
-    this.poweredWarmWallFans?.endFrame();
-    this.poweredMaskWallFans?.endFrame();
-
-    renderer.autoClear = true;
-    renderer.setClearColor(0x000000, 0);
-    renderer.setRenderTarget(this.deckWarmTarget);
-    renderer.render(this.deckBakeWarmScene, this.deckBakeCamera);
-
-    renderer.setClearColor(0x000000, 1);
-    renderer.setRenderTarget(this.deckMaskTarget);
-    renderer.render(this.deckBakeMaskScene, this.deckBakeCamera);
-
-    renderer.setRenderTarget(null);
-
-    if (this.deckWarmQuad) {
-      this.deckWarmQuad.position.set(worldW * 0.5, -(yMin + yMax) * 0.5, 0.03);
-      this.deckWarmQuad.scale.set(worldW, worldH, 1);
-    }
-    if (this.deckMaskQuad) {
-      this.deckMaskQuad.position.set(worldW * 0.5, -(yMin + yMax) * 0.5, 0.03);
-      this.deckMaskQuad.scale.set(worldW, worldH, 1);
-    }
-
-    this.bakedLightMapRef = map;
-    this.bakedLightDeck = deck;
-    this.bakedLightDoorHash1 = h1;
-    this.bakedLightDoorHash2 = h2;
-    this.bakedLightCeilingsVisible = ceilingsVisible;
-  }
-
-  private computeLitRoomPolygons(
-    engine: MonstrumGameEngine,
-    timeSec: number,
-    activeDeck: ShipDeck,
-    camX: number,
-    camY: number,
-    halfW: number,
-    halfH: number,
-    peekDest?: { deck: ShipDeck; x: number; y: number },
-    skipActiveDeckStatic = false,
-    ceilingsVisible = false
-  ): RayLightPoly[] {
-    const polys: RayLightPoly[] = [];
-    const b = engine.brute;
-    const ts = engine.map.tileSize;
-    const maskOpts = this.getMaskCurtainOpts(ts, ceilingsVisible, engine.map, activeDeck);
-    const warmOpts = this.getWarmCurtainOpts(ts, ceilingsVisible, engine.map, activeDeck);
-
-    for (const sw of engine.map.lightSwitches) {
-      if (!sw.isOn) continue;
-      const swDeck = engine.map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2';
-      const allowActive = !skipActiveDeckStatic && swDeck === activeDeck;
-      const allowPeek = peekDest !== undefined && swDeck === peekDest.deck;
-      if (!allowActive && !allowPeek) continue;
-
-      const fixtures = this.roomFixturesCache.get(sw.id) ?? [
-        { x: sw.x, y: sw.y, range: 360 },
-      ];
-      let cachedIntensity = -1;
-      let cachedSputter = 0;
-
-      for (let i = 0; i < fixtures.length; i++) {
-        const fx = fixtures[i];
-        const dx = Math.max(0, Math.abs(fx.x - camX) - halfW);
-        const dy = Math.max(0, Math.abs(fx.y - camY) - halfH);
-        const onPlayerView =
-          allowActive && dx * dx + dy * dy <= fx.range * fx.range;
-        const onPeekView =
-          allowPeek &&
-          Math.hypot(fx.x - peekDest!.x, fx.y - peekDest!.y) <= 640 + fx.range;
-        if (!onPlayerView && !onPeekView) continue;
-
-        if (cachedIntensity < 0) {
-          const deckPowered = engine.poweredDecks[swDeck];
-          const bruteDist = Math.hypot(b.x - sw.x, b.y - sw.y);
-          const flk = deckPowered
-            ? { intensity: 1, sputterAmount: 0 }
-            : getRoomLightFlicker(sw.id, timeSec, bruteDist);
-          cachedIntensity = flk.intensity;
-          cachedSputter = flk.sputterAmount;
-        }
-
-        const key = `sw:${sw.id}:${i}`;
-        const cached = this.lightPolyCache.getOrCompute(
-          key,
-          engine.map,
-          engine.doorsByTile,
-          fx.x,
-          fx.y,
-          fx.range,
-          56,
-          maskOpts,
-          warmOpts
-        );
-        polys.push({
-          cacheKey: key,
-          deck: swDeck,
-          x: fx.x,
-          y: fx.y,
-          range: fx.range,
-          intensity: cachedIntensity,
-          sputterAmount: cachedSputter,
-          fan: cached.fan,
-          warmFan: cached.warmFan ?? cached.fan,
-          poly: cached.poly,
-        });
-      }
-    }
-
-    // Master-Fuse Powered Hallway/Corridor Ceiling Fixtures (only computed when not pre-baked!)
-    for (let i = 0; i < engine.map.corridorLights.length; i++) {
-      const cl = engine.map.corridorLights[i];
-      if (!engine.poweredDecks[cl.deck]) continue;
-      const allowActive = !skipActiveDeckStatic && cl.deck === activeDeck;
-      const allowPeek = peekDest !== undefined && cl.deck === peekDest.deck;
-      if (!allowActive && !allowPeek) continue;
-
-      const dx = Math.max(0, Math.abs(cl.x - camX) - halfW);
-      const dy = Math.max(0, Math.abs(cl.y - camY) - halfH);
-      const onPlayerView =
-        allowActive && dx * dx + dy * dy <= cl.range * cl.range;
-      const onPeekView =
-        allowPeek &&
-        Math.hypot(cl.x - peekDest!.x, cl.y - peekDest!.y) <= 640 + cl.range;
-      if (!onPlayerView && !onPeekView) continue;
-
-      const key = `cl:${cl.deck}:${i}`;
-      const cached = this.lightPolyCache.getOrCompute(
-        key,
-        engine.map,
-        engine.doorsByTile,
-        cl.x,
-        cl.y,
-        cl.range,
-        36,
-        maskOpts,
-        warmOpts
-      );
-      polys.push({
-        cacheKey: key,
-        deck: cl.deck,
-        x: cl.x,
-        y: cl.y,
-        range: cl.range,
-        intensity: 0.94,
-        sputterAmount: 0,
-        fan: cached.fan,
-        warmFan: cached.warmFan ?? cached.fan,
-        poly: cached.poly,
-      });
-    }
-
-    return polys;
-  }
-
-  private computeBruteBeamPolygon(
-    engine: MonstrumGameEngine,
-    timeSec: number,
-    ceilingsVisible = false,
-    renderDeck?: ShipDeck
-  ): BruteBeamData | null {
-    const b = engine.brute;
-    if (b.stairClimbTimer > 0) return null;
-
-    const isChasing = b.state === 'CHASE' || b.state === 'SMASH_DOOR';
-    const isStunned = b.state === 'STUNNED';
-    const ox = b.x + Math.cos(b.angle) * 8;
-    const oy = b.y + Math.sin(b.angle) * 8;
-    const coneWidth = ((isChasing ? 66 : 58) * Math.PI) / 180;
-    const range = isStunned ? 175 : isChasing ? 375 : 320;
-    const intensity = isStunned
-      ? 0.22 + 0.1 * Math.sin(timeSec * 28)
-      : isChasing
-        ? 1.0
-        : 0.85;
-
-    const rayPts = computeVisibilityPolygon(
-      engine.map,
-      engine.doorsByTile,
-      ox,
-      oy,
-      b.angle - coneWidth / 2,
-      coneWidth,
-      range,
-      72
-    );
-    const poly: VisibilityVertex[] = [{ x: ox, y: oy }, ...rayPts];
-    const deck = renderDeck ?? engine.getCurrentDeck();
-    const bruteMaskOpts = this.getMaskCurtainOpts(engine.map.tileSize, ceilingsVisible, engine.map, deck);
-    if (engine.viewMode === 'FIRST_PERSON') {
-      bruteMaskOpts.ceilingCapZ = undefined;
-    }
-    const fan = this.buildDynamicFan(
-      'bruteBeam',
-      ox,
-      oy,
-      rayPts,
-      false,
-      bruteMaskOpts
-    );
-    const warmFan = this.buildDynamicFan(
-      'bruteBeam:warm',
-      ox,
-      oy,
-      rayPts,
-      false,
-      this.getWarmCurtainOpts(engine.map.tileSize, false, engine.map, deck)
-    );
-    return { ox, oy, angle: b.angle, range, intensity, isChasing, fan, warmFan, poly };
-  }
-
-  private computeIncomingStairGlow(
-    engine: MonstrumGameEngine,
-    incomingStairId: string | null,
-    timeSec: number,
-    ceilingsVisible = false,
-    renderDeck?: ShipDeck
-  ): StairGlowData | null {
-    if (!incomingStairId) return null;
-    const st = engine.map.stairwells.find((s) => s.id === incomingStairId);
-    if (!st) return null;
-    const range = 195;
-    const intensity = 0.72 + 0.28 * Math.sin(timeSec * 10);
-    const poly = computeVisibilityPolygon(
-      engine.map,
-      engine.doorsByTile,
-      st.x,
-      st.y,
-      0,
-      Math.PI * 2,
-      range,
-      64
-    );
-    const deck = renderDeck ?? st.deck;
-    const fan = this.buildDynamicFan(
-      'stairGlow',
-      st.x,
-      st.y,
-      poly,
-      true,
-      this.getMaskCurtainOpts(engine.map.tileSize, ceilingsVisible, engine.map, deck)
-    );
-    const warmFan = this.buildDynamicFan(
-      'stairGlow:warm',
-      st.x,
-      st.y,
-      poly,
-      true,
-      this.getWarmCurtainOpts(engine.map.tileSize, false, engine.map, deck)
-    );
-    return { x: st.x, y: st.y, range, intensity, fan, warmFan, poly };
-  }
-
-  private computeDoorPeekBeam(
-    engine: MonstrumGameEngine,
-    ceilingsVisible = false,
-    renderDeck?: ShipDeck
-  ): DoorPeekBeamData | null {
-    const p = engine.player;
-    if (!p.peekingDoorId || p.hidingSpotId !== null) return null;
-    const door = engine.map.doors.find(
-      (d) => d.id === p.peekingDoorId && !d.isOpen && !d.isBroken
-    );
-    if (!door) return null;
-
-    const isLitSide = engine.isDoorFarSideLit(door, p.x, p.y);
-    if (!isLitSide && p.battery <= 0) return null;
-
-    const ts = engine.map.tileSize;
-    const dcx = (door.tx + 0.5) * ts;
-    const dcy = (door.ty + 0.5) * ts;
-    const peekAngle = Math.atan2(dcy - p.y, dcx - p.x);
-    const crossSign =
-      door.orientation === 'H' ? Math.sign(dcy - p.y) || 1 : Math.sign(dcx - p.x) || 1;
-    const ox = door.orientation === 'H' ? dcx : dcx + crossSign * 10;
-    const oy = door.orientation === 'H' ? dcy + crossSign * 10 : dcy;
-    const coneWidth = ((isLitSide ? 54 : 40) * Math.PI) / 180;
-    const range = isLitSide ? 420 : 440;
-    const rayPts = computeVisibilityPolygon(
-      engine.map,
-      engine.doorsByTile,
-      ox,
-      oy,
-      peekAngle - coneWidth / 2,
-      coneWidth,
-      range,
-      44,
-      door.ty * engine.map.width + door.tx
-    );
-    const poly: VisibilityVertex[] = [{ x: ox, y: oy }, ...rayPts];
-    const deck = renderDeck ?? engine.getCurrentDeck();
-    const fan = this.buildDynamicFan(
-      'doorPeek',
-      ox,
-      oy,
-      rayPts,
-      false,
-      this.getMaskCurtainOpts(ts, ceilingsVisible, engine.map, deck)
-    );
-    const warmFan = this.buildDynamicFan(
-      'doorPeek:warm',
-      ox,
-      oy,
-      rayPts,
-      false,
-      this.getWarmCurtainOpts(ts, false, engine.map, deck)
-    );
-    return { ox, oy, range, isLitSide, fan, warmFan, poly };
-  }
-
-  private populateWarmLightingTints(
-    engine: MonstrumGameEngine,
-    renderDeck: ShipDeck,
-    litRoomPolys: RayLightPoly[],
-    bruteBeam: BruteBeamData | null,
-    stairGlow: StairGlowData | null,
-    doorPeekData: DoorPeekBeamData | null,
-    timeSec: number,
-    _ceilingsVisible = false,
-    isFirstPerson = false
-  ): void {
-    const swf = this.staticWarmFans!;
-    const wf = this.worldWarmFans!;
-
-    const roomA0 = isFirstPerson ? 0.11 : 0.145;
-    const roomA1 = isFirstPerson ? 0.06 : 0.085;
-    for (const lp of litRoomPolys) {
-      if (lp.poly.length < 3 || lp.deck !== renderDeck) continue;
-
-      if (lp.sputterAmount > 0.35) {
-        swf.addFan(
-          lp.warmFan,
-          14,
-          lp.range,
-          0.55,
-          0xe2e8f0,
-          roomA0 * lp.intensity,
-          0xcbd5e1,
-          roomA1 * lp.intensity,
-          0xcbd5e1,
-          0
-        );
-      } else {
-        swf.addFan(
-          lp.warmFan,
-          14,
-          lp.range,
-          0.55,
-          0xfef0c7,
-          roomA0 * lp.intensity,
-          0xfde09b,
-          roomA1 * lp.intensity,
-          0xfde09b,
-          0
-        );
-      }
-    }
-
-    if (bruteBeam && bruteBeam.poly.length >= 3) {
-      const ty = Math.floor(bruteBeam.oy / engine.map.tileSize);
-      if ((engine.map.deckGrid[ty]?.[0] ?? renderDeck) === renderDeck) {
-        const bruteCone = isFirstPerson
-          ? {
-              angle: bruteBeam.angle,
-              innerHalfRad: (10 * Math.PI) / 180,
-              outerHalfRad: ((bruteBeam.isChasing ? 33 : 29) * Math.PI) / 180,
-            }
-          : undefined;
-        wf.addFan(
-          bruteBeam.warmFan,
-          6,
-          bruteBeam.range,
-          0.5,
-          0xffc369,
-          (isFirstPerson
-            ? bruteBeam.isChasing
-              ? 0.16
-              : 0.12
-            : bruteBeam.isChasing
-              ? 0.44
-              : 0.34) * bruteBeam.intensity,
-          0xf97316,
-          (isFirstPerson
-            ? bruteBeam.isChasing
-              ? 0.07
-              : 0.05
-            : bruteBeam.isChasing
-              ? 0.24
-              : 0.17) * bruteBeam.intensity,
-          0xea580c,
-          0,
-          bruteCone
-        );
-      }
-    }
-
-    if (stairGlow && stairGlow.poly.length >= 3) {
-      wf.addFan(
-        stairGlow.warmFan,
-        10,
-        stairGlow.range,
-        0.55,
-        0xff8c1e,
-        (isFirstPerson ? 0.18 : 0.42) * stairGlow.intensity,
-        0xea580c,
-        (isFirstPerson ? 0.06 : 0.18) * stairGlow.intensity,
-        0xea580c,
-        0
-      );
-    }
-
-    if (doorPeekData && !doorPeekData.isLitSide && doorPeekData.poly.length >= 3) {
-      wf.addFan(
-        doorPeekData.warmFan,
-        6,
-        doorPeekData.range,
-        0.55,
-        0xfef9e0,
-        isFirstPerson ? 0.1 : 0.22,
-        0xe2e8f0,
-        isFirstPerson ? 0.03 : 0.09,
-        0xe2e8f0,
-        0
-      );
-    }
-
-    const ts = engine.map.tileSize;
-    const warmOpts = this.getWarmCurtainOpts(ts, false, engine.map, renderDeck);
-    for (let i = 0; i < engine.droppedLights.length; i++) {
-      const l = engine.droppedLights[i];
-      const lTx = Math.floor(l.x / ts);
-      const lTy = Math.floor(l.y / ts);
-      if ((engine.map.deckGrid[lTy]?.[lTx] ?? 'DECK_2') !== renderDeck) continue;
-      const r = l.type === 'FLARE' ? 220 + Math.sin(timeSec * 22) * 14 : 140;
-      const poly = computeVisibilityPolygon(
-        engine.map,
-        engine.doorsByTile,
-        l.x,
-        l.y,
-        0,
-        Math.PI * 2,
-        r,
-        56
-      );
-      if (poly.length < 3) continue;
-      const fan = this.buildDynamicFan(`dropped:${l.id}`, l.x, l.y, poly, true, warmOpts);
-      if (l.type === 'FLARE') {
-        wf.addFan(fan, 4, r, 0.6, 0xfb7185, 0.24, 0xf43f5e, 0.09, 0xf43f5e, 0);
-      } else {
-        wf.addFan(fan, 4, r, 0.6, 0x34d399, 0.18, 0x10b981, 0.07, 0x10b981, 0);
-      }
-    }
-  }
-
-  private computePlayerSightPolys(
+  private computeDebugPlayerSightPolys(
     engine: MonstrumGameEngine,
     width: number,
     height: number,
     zoom: number,
-    doorPeekData: DoorPeekBeamData | null,
-    isFirstPerson = false,
-    renderDeck?: ShipDeck
+    isFirstPerson: boolean
   ): VisibilityVertex[][] {
     const p = engine.player;
     const isHiding = p.hidingSpotId !== null;
-    const isPeekingSpot = p.peekingSpotId !== null;
-    const sightPolys: VisibilityVertex[][] = [];
+    const isPeekingSpot = p.peekingSpotId !== null || engine.debugConfig.forceVentPeek;
+    const polys: VisibilityVertex[][] = [];
 
     if (isHiding && !isPeekingSpot) {
-      sightPolys.push(
-        computeVisibilityPolygon(
-          engine.map,
-          engine.doorsByTile,
-          p.x,
-          p.y,
-          0,
-          Math.PI * 2,
-          34,
-          28
-        )
+      polys.push(
+        computeVisibilityPolygon(engine.map, engine.doorsByTile, p.x, p.y, 0, Math.PI * 2, 34, 28)
       );
     } else if (isHiding && isPeekingSpot) {
-      sightPolys.push(
-        computeVisibilityPolygon(
-          engine.map,
-          engine.doorsByTile,
-          p.x,
-          p.y,
-          0,
-          Math.PI * 2,
-          32,
-          24
-        )
-      );
-      const coneWidth = ((isFirstPerson ? 108 : 54) * Math.PI) / 180;
-      sightPolys.push([
+      const coneWidth = ((isFirstPerson ? 112 : 60) * Math.PI) / 180;
+      polys.push([
         { x: p.x, y: p.y },
         ...computeVisibilityPolygon(
           engine.map,
@@ -3434,481 +3007,51 @@ export class GameRenderer {
           p.angle - coneWidth / 2,
           coneWidth,
           460,
-          isFirstPerson ? 64 : 48
+          64
         ),
       ]);
     } else {
-      const deck = renderDeck ?? engine.getCurrentDeck();
-      const maxSightDist = isFirstPerson
-        ? deck === 'DECK_3'
-          ? 2600
-          : 980
-        : Math.hypot(width, height) / (2 * zoom) + 260;
-      sightPolys.push(
-        computeVisibilityPolygon(
-          engine.map,
-          engine.doorsByTile,
-          p.x,
-          p.y,
-          0,
-          Math.PI * 2,
-          maxSightDist,
-          isFirstPerson ? (deck === 'DECK_3' ? 180 : 140) : 120
-        )
+      const r = isFirstPerson ? 950 : Math.hypot(width / (2 * zoom), height / (2 * zoom)) + 150;
+      polys.push(
+        computeVisibilityPolygon(engine.map, engine.doorsByTile, p.x, p.y, 0, Math.PI * 2, r, 144)
       );
     }
 
-    if (doorPeekData) {
-      sightPolys.push(doorPeekData.poly);
-    }
-
-    return sightPolys;
-  }
-
-  private populateLosScene(
-    sightPolys: VisibilityVertex[][],
-    playerX: number,
-    playerY: number,
-    tileSize: number,
-    ceilingsVisible = false,
-    map?: ShipMap,
-    renderDeck?: ShipDeck
-  ): void {
-    const lf = this.losFans!;
-    lf.beginFrame();
-    this.portalLosFans?.clear();
-    const maskOpts = this.getMaskCurtainOpts(tileSize, ceilingsVisible, map, renderDeck);
-
-    for (let i = 0; i < sightPolys.length; i++) {
-      const poly = sightPolys[i];
-      if (poly.length < 3) continue;
-      // poly[0] is the closed 360-deg visibility loop cast around (playerX, playerY);
-      // subsequent entries (vent/door peek cones) start with their exact ray origin vertex.
-      const ox = poly[0].x;
-      const oy = poly[0].y;
-      const isClosedLoop = i === 0;
-      const fanPts = isClosedLoop ? poly : poly.slice(1);
-      const centerX = isClosedLoop ? playerX : ox;
-      const centerY = isClosedLoop ? playerY : oy;
-      const fan = this.buildDynamicFan(`los:${i}`, centerX, centerY, fanPts, isClosedLoop, maskOpts);
-      lf.addFan(fan, 1, 4000, 0.5, 0xffffff, 1, 0xffffff, 1, 0xffffff, 1);
-    }
-
-    lf.endFrame();
-  }
-
-  private addMaskFan(
-    batch: FanBatch,
-    fan: FanMeshData,
-    innerR: number,
-    range: number,
-    stopPos: number,
-    a0: number,
-    a1: number,
-    cone?: { angle: number; innerHalfRad: number; outerHalfRad: number }
-  ): void {
-    batch.addFan(fan, innerR, range, stopPos, 0xffffff, a0, 0xffffff, a1, 0xffffff, 0, cone);
-  }
-
-  private populateLightMaskScene(
-    engine: MonstrumGameEngine,
-    activeDeck: ShipDeck,
-    timeSec: number,
-    litRoomPolys: RayLightPoly[],
-    bruteBeam: BruteBeamData | null,
-    stairGlow: StairGlowData | null,
-    doorPeekData: DoorPeekBeamData | null,
-    sightPolys: VisibilityVertex[][],
-    ceilingsVisible = false,
-    isFirstPerson = false
-  ): void {
-    const smf = this.staticMaskFans!;
-    const mf = this.lightMaskFans!;
-    smf.beginFrame();
-    mf.beginFrame();
-
-    const p = engine.player;
-    const ts = engine.map.tileSize;
-    const maskOpts = this.getMaskCurtainOpts(ts, ceilingsVisible, engine.map, activeDeck);
-    const isHiding = p.hidingSpotId !== null;
-    const isPeekingSpot = p.peekingSpotId !== null;
-    const poweredMaskVisible =
-      activeDeck === this.bakedLightDeck && engine.poweredDecks[activeDeck];
-    if (this.deckMaskQuad) {
-      this.deckMaskQuad.visible = poweredMaskVisible;
-    }
-    this.poweredMaskWallFans?.setVisible(poweredMaskVisible);
-
-    // 0. Exterior Deck 3 moonlit base across visible outdoor walls & weather decks
-    if (
-      activeDeck === 'DECK_3' &&
-      (isFirstPerson || ceilingsVisible) &&
-      !isHiding &&
-      this.isDeck3ExteriorPos(engine.map, p.x, p.y) &&
-      sightPolys[0]?.length >= 3
-    ) {
-      const moonCurtainOpts: FanCurtainOptions = {
-        ...this.getMaskCurtainOpts(ts, false),
-        pushInwardPx: 0,
-      };
-      const moonFan = this.buildDynamicFan(
-        'mask:deck3Moon',
-        p.x,
-        p.y,
-        sightPolys[0],
-        true,
-        moonCurtainOpts
+    if (!isHiding && p.peekingDoorId) {
+      const door = engine.map.doors.find(
+        (d) => d.id === p.peekingDoorId && !d.isOpen && !d.isBroken
       );
-      smf.addFan(
-        moonFan,
-        24,
-        2600,
-        0.5,
-        0xa2b9d8,
-        0.95,
-        0xa2b9d8,
-        0.86,
-        0xa2b9d8,
-        0.76
-      );
-    }
-
-    // 1. Close tactile ambient awareness around player
-    const ambientRadius = isHiding ? 34 : isFirstPerson ? 128 : 92;
-    const ambPoly = computeVisibilityPolygon(
-      engine.map,
-      engine.doorsByTile,
-      p.x,
-      p.y,
-      0,
-      Math.PI * 2,
-      ambientRadius,
-      36
-    );
-    if (ambPoly.length >= 3) {
-      const fan = this.buildDynamicFan('mask:ambient', p.x, p.y, ambPoly, true, maskOpts);
-      this.addMaskFan(
-        mf,
-        fan,
-        6,
-        ambientRadius,
-        isFirstPerson && !isHiding ? 0.42 : 0.55,
-        isHiding ? 0.86 : isFirstPerson ? 0.85 : 0.9,
-        isHiding ? 0.34 : isFirstPerson ? 0.4 : 0.44
-      );
-    }
-
-    // 2. Flashlight double-cone (broad spill + focused HDR hotspot core) or silent lit-room vent peek
-    if (p.flashlightOn && p.battery > 0 && (!isHiding || isPeekingSpot)) {
-      const range = isFirstPerson
-        ? isPeekingSpot
-          ? 480
-          : 580
-        : isPeekingSpot
-          ? 460
-          : 520;
-      const coneWidthDeg = isFirstPerson
-        ? isPeekingSpot
-          ? 70
-          : 136
-        : isPeekingSpot
-          ? 54
-          : 82;
-      const coneWidth = (coneWidthDeg * Math.PI) / 180;
-      const flicker = p.battery < 18 && Math.sin(timeSec * 37) > 0.72 ? 0.45 : 1.0;
-      const conePoly = computeVisibilityPolygon(
-        engine.map,
-        engine.doorsByTile,
-        p.x,
-        p.y,
-        p.angle - coneWidth / 2,
-        coneWidth,
-        range,
-        isFirstPerson ? 88 : 72
-      );
-      if (conePoly.length >= 2) {
-        const fan = this.buildDynamicFan('mask:flashlight', p.x, p.y, conePoly, false, maskOpts);
-        const fpCone = isFirstPerson
-          ? {
-              angle: p.angle,
-              innerHalfRad: ((isPeekingSpot ? 18 : 30) * Math.PI) / 180,
-              outerHalfRad: ((isPeekingSpot ? 34 : 66) * Math.PI) / 180,
-            }
-          : undefined;
-        this.addMaskFan(
-          mf,
-          fan,
-          12,
-          range,
-          0.68,
-          0.98 * flicker,
-          0.82 * flicker,
-          fpCone
-        );
-      }
-
-      const coreRange = isFirstPerson
-        ? isPeekingSpot
-          ? 520
-          : 600
-        : isPeekingSpot
-          ? 500
-          : 560;
-      const coreWidthDeg = isFirstPerson
-        ? isPeekingSpot
-          ? 28
-          : 44
-        : isPeekingSpot
-          ? 26
-          : 34;
-      const coreWidth = (coreWidthDeg * Math.PI) / 180;
-      const corePoly = computeVisibilityPolygon(
-        engine.map,
-        engine.doorsByTile,
-        p.x,
-        p.y,
-        p.angle - coreWidth / 2,
-        coreWidth,
-        coreRange,
-        36
-      );
-      if (corePoly.length >= 2) {
-        const coreMaskOpts = isFirstPerson ? { ...maskOpts, ceilingCapZ: undefined } : maskOpts;
-        const coreFan = this.buildDynamicFan('mask:flashlightCore', p.x, p.y, corePoly, false, coreMaskOpts);
-        const fpCoreCone = isFirstPerson
-          ? {
-              angle: p.angle,
-              innerHalfRad: (8 * Math.PI) / 180,
-              outerHalfRad: ((isPeekingSpot ? 13 : 20) * Math.PI) / 180,
-            }
-          : undefined;
-        this.addMaskFan(
-          mf,
-          coreFan,
-          10,
-          coreRange,
-          0.56,
-          0.74 * flicker,
-          0.46 * flicker,
-          fpCoreCone
-        );
-      }
-    } else if (
-      isHiding &&
-      isPeekingSpot &&
-      !p.flashlightOn &&
-      engine.isHidingSpotRoomLit(p.hidingSpotId)
-    ) {
-      const range = 420;
-      const coneWidth = ((isFirstPerson ? 108 : 54) * Math.PI) / 180;
-      const conePoly = computeVisibilityPolygon(
-        engine.map,
-        engine.doorsByTile,
-        p.x,
-        p.y,
-        p.angle - coneWidth / 2,
-        coneWidth,
-        range,
-        isFirstPerson ? 68 : 56
-      );
-      if (conePoly.length >= 2) {
-        const fan = this.buildDynamicFan('mask:ventPeek', p.x, p.y, conePoly, false, maskOpts);
-        const ventCone = isFirstPerson
-          ? {
-              angle: p.angle,
-              innerHalfRad: (24 * Math.PI) / 180,
-              outerHalfRad: (52 * Math.PI) / 180,
-            }
-          : undefined;
-        this.addMaskFan(mf, fan, 12, range, 0.65, 0.74, 0.48, ventCone);
-      }
-    }
-
-    // 3. Closed-door keyhole/crack peek cone
-    if (doorPeekData && doorPeekData.poly.length >= 3) {
-      const cutRange = doorPeekData.isLitSide ? 115 : doorPeekData.range;
-      this.addMaskFan(
-        mf,
-        doorPeekData.fan,
-        10,
-        cutRange,
-        0.7,
-        doorPeekData.isLitSide ? 0.42 : 0.95,
-        doorPeekData.isLitSide ? 0.16 : 0.74
-      );
-    }
-
-    // 4. Overhead room lights & powered corridor fixtures (viewport-culled, statically cached & batched!)
-    for (const lp of litRoomPolys) {
-      if (lp.poly.length < 3 || lp.deck !== activeDeck) continue;
-      this.addMaskFan(
-        smf,
-        lp.fan,
-        20,
-        lp.range,
-        0.65,
-        1.12 * lp.intensity,
-        0.84 * lp.intensity
-      );
-    }
-
-    // 5. Brute Searchlight Beam (+ soft wide ceiling bounce in FP so ceiling isn't laser-streaked)
-    if (bruteBeam && bruteBeam.poly.length >= 3) {
-      const ty = Math.floor(bruteBeam.oy / engine.map.tileSize);
-      if ((engine.map.deckGrid[ty]?.[0] ?? activeDeck) === activeDeck) {
-        const bruteCone = isFirstPerson
-          ? {
-              angle: bruteBeam.angle,
-              innerHalfRad: (10 * Math.PI) / 180,
-              outerHalfRad: ((bruteBeam.isChasing ? 33 : 29) * Math.PI) / 180,
-            }
-          : undefined;
-        this.addMaskFan(
-          mf,
-          bruteBeam.fan,
-          10,
-          bruteBeam.range,
-          0.66,
-          1.14 * bruteBeam.intensity,
-          0.84 * bruteBeam.intensity,
-          bruteCone
-        );
-        if (isFirstPerson && ceilingsVisible) {
-          const bounceR = Math.min(220, bruteBeam.range * 0.65);
-          const bouncePoly = computeVisibilityPolygon(
-            engine.map,
-            engine.doorsByTile,
-            bruteBeam.ox,
-            bruteBeam.oy,
-            0,
-            Math.PI * 2,
-            bounceR,
-            32
-          );
-          if (bouncePoly.length >= 3) {
-            const bounceFan = this.buildDynamicFan(
-              'mask:bruteBounce',
-              bruteBeam.ox,
-              bruteBeam.oy,
-              bouncePoly,
-              true,
-              maskOpts
-            );
-            this.addMaskFan(
-              mf,
-              bounceFan,
-              10,
-              bounceR,
-              0.55,
-              0.46 * bruteBeam.intensity,
-              0.16 * bruteBeam.intensity
-            );
-          }
+      if (door) {
+        const ts = engine.map.tileSize;
+        const dcx = (door.tx + 0.5) * ts;
+        const dcy = (door.ty + 0.5) * ts;
+        const peekAngle = Math.atan2(dcy - p.y, dcx - p.x);
+        const crossSign =
+          door.orientation === 'H' ? Math.sign(dcy - p.y) || 1 : Math.sign(dcx - p.x) || 1;
+        const ox = door.orientation === 'H' ? dcx : dcx + crossSign * 11;
+        const oy = door.orientation === 'H' ? dcy + crossSign * 11 : dcy;
+        const isLitSide = engine.isDoorFarSideLit(door, p.x, p.y);
+        if (isLitSide || p.battery > 0) {
+          const coneW = ((isLitSide ? 56 : 44) * Math.PI) / 180;
+          polys.push([
+            { x: ox, y: oy },
+            ...computeVisibilityPolygon(
+              engine.map,
+              engine.doorsByTile,
+              ox,
+              oy,
+              peekAngle - coneW / 2,
+              coneW,
+              isLitSide ? 420 : 440,
+              44,
+              door.ty * engine.map.width + door.tx
+            ),
+          ]);
         }
       }
     }
 
-    // 6. Incoming Brute Stairwell Glow
-    if (stairGlow && stairGlow.poly.length >= 3) {
-      this.addMaskFan(
-        mf,
-        stairGlow.fan,
-        8,
-        stairGlow.range,
-        0.58,
-        0.92 * stairGlow.intensity,
-        0.56 * stairGlow.intensity
-      );
-    }
-
-    // 7. Dropped Glowsticks & Flares
-    for (const l of engine.droppedLights) {
-      const lTx = Math.floor(l.x / ts);
-      const lTy = Math.floor(l.y / ts);
-      if ((engine.map.deckGrid[lTy]?.[lTx] ?? 'DECK_2') !== activeDeck) continue;
-      const r = l.type === 'FLARE' ? 220 + Math.sin(timeSec * 22) * 14 : 140;
-      const lightPoly = computeVisibilityPolygon(
-        engine.map,
-        engine.doorsByTile,
-        l.x,
-        l.y,
-        0,
-        Math.PI * 2,
-        r,
-        56
-      );
-      if (lightPoly.length < 3) continue;
-      const fan = this.buildDynamicFan(`mask:drop:${l.id}`, l.x, l.y, lightPoly, true, maskOpts);
-      this.addMaskFan(mf, fan, 6, r, 0.7, 0.94, 0.65);
-    }
-
-    // 8. Escape Zone Beacons (only active deck)
-    const esc = engine.escape;
-    const bTx = engine.map.lifeboatPos.tx;
-    const bTy = engine.map.lifeboatPos.ty;
-    const voidNorth = engine.map.tiles[bTy - 1]?.[bTx] === 'VOID';
-    const outSign = voidNorth ? -1 : 1;
-    const boatSwing =
-      esc.lifeboatState === 'READY'
-        ? 1
-        : esc.lifeboatState === 'ACTIVATING'
-          ? esc.lifeboatActivationProgress
-          : 0;
-    const hasBoatBattery = esc.lifeboatParts.includes('MARINE_BATTERY');
-
-    const beacons: Array<{ deck: ShipDeck; key: string; x: number; y: number; r: number; alpha: number }> = [
-      {
-        deck: 'DECK_2',
-        key: 'beacon:lifeboat',
-        x: engine.map.lifeboatPos.x + 14,
-        y: engine.map.lifeboatPos.y + outSign * boatSwing * 32,
-        r: hasBoatBattery ? 145 : 115,
-        alpha: hasBoatBattery ? 0.85 : 0.65,
-      },
-      {
-        deck: 'DECK_3',
-        key: 'beacon:heli',
-        x: engine.map.heliPos.x,
-        y: engine.map.heliPos.y,
-        r: esc.heliState !== 'IDLE' ? 150 : 120,
-        alpha: esc.heliState !== 'IDLE' ? 0.82 : 0.65,
-      },
-      {
-        deck: 'DECK_1',
-        key: 'beacon:sub',
-        x: engine.map.submarinePos.x,
-        y: engine.map.submarinePos.y,
-        r: esc.submarineState !== 'IDLE' ? 165 : 130,
-        alpha: esc.submarineState !== 'IDLE' ? 0.85 : 0.68,
-      },
-    ];
-
-    for (const bc of beacons) {
-      if (bc.deck !== activeDeck) continue;
-      const cached = this.lightPolyCache.getOrCompute(
-        bc.key,
-        engine.map,
-        engine.doorsByTile,
-        bc.x,
-        bc.y,
-        bc.r,
-        40,
-        maskOpts
-      );
-      if (cached.poly.length < 3) continue;
-      this.addMaskFan(
-        smf,
-        cached.fan,
-        6,
-        bc.r,
-        0.5,
-        bc.alpha,
-        bc.alpha * 0.5
-      );
-    }
-
-    smf.endFrame();
-    mf.endFrame();
+    return polys;
   }
 
   private isWithinVentPeekCone(p: MonstrumGameEngine['player'], tx: number, ty: number): boolean {
@@ -3931,7 +3074,8 @@ export class GameRenderer {
     incomingStairId: string | null,
     cullHalfW: number,
     cullHalfH: number,
-    isFirstPerson = false
+    isFirstPerson: boolean,
+    renderMode: DebugRenderMode
   ): void {
     const sp = this.sprites!;
     const ps = this.postSprites!;
@@ -3945,14 +3089,15 @@ export class GameRenderer {
     this.postLinesRed!.beginFrame();
     this.postLinesWhite!.beginFrame();
     this.ringBatch?.beginFrame();
-    this.bruteFovFanBatch?.clear();
+    if (this.bruteFovMesh) this.bruteFovMesh.visible = false;
 
     const p = engine.player;
     const b = engine.brute;
+    const isMaskMode = renderMode === 'LOS_MASK' || renderMode === 'LIGHT_MASK';
     const canSeeOut = !(p.hidingSpotId !== null && p.peekingSpotId === null);
 
-    // 1. Light switch beacons (Top-Down / FreeCam floor dots; 3D switches carry emissive LEDs in FP)
-    if (canSeeOut && !isFirstPerson) {
+    // 1. Light switch & stairwell beacons (Top-Down / FreeCam floor dots, skipped in mask inspection)
+    if (canSeeOut && !isFirstPerson && !isMaskMode) {
       for (const sw of engine.map.lightSwitches) {
         const swDeck = engine.map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2';
         if (swDeck !== activeDeck) continue;
@@ -3981,7 +3126,6 @@ export class GameRenderer {
         });
       }
 
-      // 2. Stairwell beacons (Top-Down / FreeCam floor beacons)
       for (const st of engine.map.stairwells) {
         if (st.deck !== activeDeck) continue;
         const dist = Math.hypot(st.x - p.x, st.y - p.y);
@@ -4018,8 +3162,8 @@ export class GameRenderer {
       }
     }
 
-    // 3. Stair climb ring
-    if (p.climbingStairId) {
+    // 2. Stair climb ring (Top-Down / FreeCam only)
+    if (p.climbingStairId && !isFirstPerson && !isMaskMode) {
       const st = engine.map.stairwells.find((s) => s.id === p.climbingStairId);
       if (st) {
         const progress = Math.max(0, Math.min(1, p.climbProgress));
@@ -4052,100 +3196,98 @@ export class GameRenderer {
       }
     }
 
-    // 4. Brute visor eyes & furnace core gleam in darkness (LoS-gated, aligned to 3D rig anchors)
-    const renderMode = engine.debugConfig.enabled ? engine.debugConfig.renderMode : 'NORMAL';
-    if (renderMode !== 'FULLBRIGHT') {
-      this.addBruteEyesPostSprites(engine, activeDeck, timeSec, ps);
+    // 3. Brute visor eyes & furnace core gleam in darkness
+    if (renderMode === 'NORMAL' || renderMode === 'LOS_ONLY') {
+      this.addBruteEyesPostSprites(engine, activeDeck, timeSec, ps, isFirstPerson);
     }
 
-    // 5. Acoustic ripples (constant crisp thin stroke width across all radii)
-    const ringHalfThick = 0.68 / Math.max(0.75, zoom);
-    const ringFeather = 0.52 / Math.max(0.75, zoom);
-    for (const r of engine.ripples) {
-      this.setColorFromCss(this.tmpColor, r.color);
-      this.ringBatch?.addRing(
-        r.x,
-        r.y,
-        r.radius,
-        ringHalfThick,
-        ringFeather,
-        this.tmpColor,
-        Math.max(0, r.alpha)
-      );
+    // 4. Acoustic ripples (Top-Down / FreeCam only)
+    if (!isFirstPerson && !isMaskMode) {
+      const ringHalfThick = 0.68 / Math.max(0.75, zoom);
+      const ringFeather = 0.52 / Math.max(0.75, zoom);
+      for (const r of engine.ripples) {
+        this.setColorFromCss(this.tmpColor, r.color);
+        this.ringBatch?.addRing(
+          r.x,
+          r.y,
+          r.radius,
+          ringHalfThick,
+          ringFeather,
+          this.tmpColor,
+          Math.max(0, r.alpha)
+        );
+      }
     }
 
-    // 6. Interact halo (Top-Down / FreeCam only; First-Person uses crisp HUD crosshair reticle)
+    // 5. Interact halo (Top-Down explicit cursor raycast only; proximity aura has NO visuals)
     const rt = engine.raycastTarget;
-    if (rt && rt.inReach && rt.hasLos && !isFirstPerson && p.peekingDoorId === null && p.hidingSpotId === null) {
+    if (
+      rt &&
+      rt.inReach &&
+      rt.hasLos &&
+      rt.fromCursorRaycast !== false &&
+      !isFirstPerson &&
+      !isMaskMode &&
+      p.peekingDoorId === null &&
+      p.hidingSpotId === null
+    ) {
       let tx = rt.hitX;
       let ty = rt.hitY;
-      let tz = Math.max(0.5, rt.hitZ);
       if (rt.kind === 'PICKUP') {
         const wp = engine.worldPickups.find((w) => w.id === Number(rt.targetId));
         if (wp) {
           tx = wp.x;
           ty = wp.y;
-          tz = 8;
         }
       } else if (rt.kind === 'HIDING') {
         const hs = engine.map.hidingSpots.find((h) => h.id === rt.targetId);
         if (hs) {
           tx = hs.x;
           ty = hs.y;
-          tz = 14;
         }
       } else if (rt.kind === 'PAPER_MAP') {
         const pm = engine.map.paperMaps.find((m) => m.id === rt.targetId);
         if (pm) {
           tx = pm.x;
           ty = pm.y;
-          tz = 16;
         }
       } else if (rt.kind === 'FUSE_SOCKET') {
         const fs = engine.map.fuseSockets.find((f) => f.id === rt.targetId);
         if (fs) {
           tx = fs.x;
           ty = fs.y;
-          tz = 18;
         }
       } else if (rt.kind === 'LIGHT_SWITCH') {
         const sw = engine.map.lightSwitches.find((s) => s.id === rt.targetId);
         if (sw) {
           tx = sw.x;
           ty = sw.y;
-          tz = 22;
         }
       } else if (rt.kind === 'STAIRWELL') {
         const st = engine.map.stairwells.find((s) => s.id === rt.targetId);
         if (st) {
           tx = st.x;
           ty = st.y;
-          tz = 4;
         }
       } else if (rt.kind === 'DOOR') {
         const door = engine.map.doors.find((d) => d.id === rt.targetId);
         if (door) {
           tx = (door.tx + 0.5) * engine.map.tileSize;
           ty = (door.ty + 0.5) * engine.map.tileSize;
-          tz = 18;
         }
       } else if (rt.kind === 'ESCAPE_LIFEBOAT') {
         tx = engine.map.lifeboatPos.x;
         ty = engine.map.lifeboatPos.y;
-        tz = 16;
       } else if (rt.kind === 'ESCAPE_HELI' && rt.subTarget !== 'CHAIN') {
         tx = engine.map.heliPos.x;
         ty = engine.map.heliPos.y;
-        tz = 20;
       } else if (rt.kind === 'ESCAPE_SUBMARINE') {
         tx = rt.subTarget === 'LEVER' ? engine.map.submarinePos.leverX : engine.map.submarinePos.x;
         ty = rt.subTarget === 'LEVER' ? engine.map.submarinePos.leverY : engine.map.submarinePos.y;
-        tz = rt.subTarget === 'LEVER' ? 18 : 10;
       }
       const pulse = 16 + Math.sin(timeSec * 6) * 2.5;
       ps.place(sp.softRing, tx, ty, {
-        z: engine.viewMode === 'FIRST_PERSON' ? tz : 0,
-        billboardQuaternion: engine.viewMode === 'FIRST_PERSON' ? this.worldCamera.quaternion : undefined,
+        z: 0,
         scaleX: (pulse * 2) / sp.softRing.w,
         scaleY: (pulse * 2) / sp.softRing.h,
         tint: 0xf8fafc,
@@ -4154,7 +3296,7 @@ export class GameRenderer {
       });
     }
 
-    // 7. Debug Overlays
+    // 6. Debug Overlays
     if (engine.debugConfig.enabled) {
       this.populateDebugOverlays(
         engine,
@@ -4165,7 +3307,8 @@ export class GameRenderer {
         camX,
         camY,
         cullHalfW,
-        cullHalfH
+        cullHalfH,
+        isFirstPerson
       );
     }
 
@@ -4185,7 +3328,8 @@ export class GameRenderer {
     engine: MonstrumGameEngine,
     activeDeck: ShipDeck,
     timeSec: number,
-    ps: SpritePool
+    ps: SpritePool,
+    isFirstPerson = false
   ): void {
     const sp = this.sprites!;
     const b = engine.brute;
@@ -4229,6 +3373,24 @@ export class GameRenderer {
     }
     if (!visible) return;
 
+    const fpOccluders = this.fpOccScratch;
+    fpOccluders.length = 0;
+    const ceilVis = this.isCeilingsVisible(engine);
+    if (isFirstPerson) {
+      if (this.structure3d) {
+        const sOcc = this.structure3d.getRaycastOccluders(activeDeck, p.x, p.y, 680);
+        for (let i = 0; i < sOcc.length; i++) fpOccluders.push(sOcc[i]);
+      }
+      if (this.objects3d) {
+        const oOcc = this.objects3d.getRaycastOccluders(activeDeck, p.x, p.y, 680);
+        for (let i = 0; i < oOcc.length; i++) fpOccluders.push(oOcc[i]);
+      }
+      if (this.escapes3d) {
+        const eOcc = this.escapes3d.getRaycastOccluders(activeDeck, p.x, p.y, 680);
+        for (let i = 0; i < eOcc.length; i++) fpOccluders.push(eOcc[i]);
+      }
+    }
+
     const isChasing = b.state === 'CHASE' || b.state === 'SMASH_DOOR';
     const isStalking = b.state === 'STALK' || b.state === 'CHECK_HIDING';
     const pulse = 0.78 + Math.sin(timeSec * 10) * 0.22;
@@ -4247,6 +3409,41 @@ export class GameRenderer {
       opacity: number,
       renderOrder: number
     ) => {
+      if (isFirstPerson) {
+        this.eyeTargetVec.set(wx, -wy, wz);
+        this.eyeRayDir.subVectors(this.eyeTargetVec, this.worldCamera.position);
+        const dist3d = this.eyeRayDir.length();
+        if (dist3d > 2) {
+          this.eyeRayDir.divideScalar(dist3d);
+          const gridBlocked = traceGrid3DOcclusion(
+            engine.map,
+            activeDeck,
+            ceilVis,
+            this.worldCamera.position.x,
+            -this.worldCamera.position.y,
+            this.worldCamera.position.z,
+            this.eyeRayDir.x,
+            -this.eyeRayDir.y,
+            this.eyeRayDir.z,
+            dist3d - 1.5,
+            this.upStairTileSet,
+            this.gridOccScratch
+          );
+          if (gridBlocked) {
+            return;
+          }
+          if (fpOccluders.length > 0) {
+            this.eyeRaycaster.set(this.worldCamera.position, this.eyeRayDir);
+            this.eyeRaycaster.near = 0.5;
+            this.eyeRaycaster.far = dist3d - 1.5;
+            this.eyeOccScratch.length = 0;
+            this.eyeRaycaster.intersectObjects(fpOccluders, false, this.eyeOccScratch);
+            if (this.eyeOccScratch.length > 0) {
+              return;
+            }
+          }
+        }
+      }
       ps.place(sp.softDisc, wx, wy, {
         z: wz,
         billboardQuaternion: camQ,
@@ -4259,7 +3456,6 @@ export class GameRenderer {
     };
 
     if (anchors && anchors.valid) {
-      // Subtle visor ember aura + razor-narrow eye slits at exact 3D helm coordinates
       placeGlow3d(
         anchors.browX,
         anchors.browY,
@@ -4273,7 +3469,6 @@ export class GameRenderer {
       placeGlow3d(anchors.leftEyeX, anchors.leftEyeY, anchors.leftEyeZ, 4.4, 2.0, eyeTint, 0.92, 2);
       placeGlow3d(anchors.rightEyeX, anchors.rightEyeY, anchors.rightEyeZ, 4.4, 2.0, eyeTint, 0.92, 2);
 
-      // Subtle molten furnace core gleam on sternum in darkness
       placeGlow3d(
         anchors.chestX,
         anchors.chestY,
@@ -4333,17 +3528,68 @@ export class GameRenderer {
   private populateDebugOverlays(
     engine: MonstrumGameEngine,
     renderDeck: ShipDeck,
-    width: number,
-    height: number,
-    zoom: number,
+    _width: number,
+    _height: number,
+    _zoom: number,
     camX: number,
     camY: number,
     cullHalfW: number,
-    cullHalfH: number
+    cullHalfH: number,
+    isFirstPerson = false
   ): void {
     const cfg = engine.debugConfig;
     const halfW = cullHalfW + 80;
     const halfH = cullHalfH + 80;
+    const camQ = isFirstPerson ? this.worldCamera.quaternion : undefined;
+    const fpOccluders = this.fpOccScratch;
+    fpOccluders.length = 0;
+    const ceilVis = this.isCeilingsVisible(engine);
+    if (isFirstPerson) {
+      const p = engine.player;
+      const scanRange = Math.max(460, cullHalfW, cullHalfH);
+      if (this.structure3d) {
+        const sOcc = this.structure3d.getRaycastOccluders(renderDeck, p.x, p.y, scanRange);
+        for (let i = 0; i < sOcc.length; i++) fpOccluders.push(sOcc[i]);
+      }
+      if (this.objects3d) {
+        const oOcc = this.objects3d.getRaycastOccluders(renderDeck, p.x, p.y, scanRange);
+        for (let i = 0; i < oOcc.length; i++) fpOccluders.push(oOcc[i]);
+      }
+      if (this.escapes3d) {
+        const eOcc = this.escapes3d.getRaycastOccluders(renderDeck, p.x, p.y, scanRange);
+        for (let i = 0; i < eOcc.length; i++) fpOccluders.push(eOcc[i]);
+      }
+    }
+    const isFpPointVisible = (wx: number, wy: number, wz: number): boolean => {
+      if (!isFirstPerson) return true;
+      this.eyeTargetVec.set(wx, -wy, wz);
+      this.eyeRayDir.subVectors(this.eyeTargetVec, this.worldCamera.position);
+      const dist3d = this.eyeRayDir.length();
+      if (dist3d <= 2) return true;
+      this.eyeRayDir.divideScalar(dist3d);
+      const gridBlocked = traceGrid3DOcclusion(
+        engine.map,
+        renderDeck,
+        ceilVis,
+        this.worldCamera.position.x,
+        -this.worldCamera.position.y,
+        this.worldCamera.position.z,
+        this.eyeRayDir.x,
+        -this.eyeRayDir.y,
+        this.eyeRayDir.z,
+        dist3d - 1.5,
+        this.upStairTileSet,
+        this.gridOccScratch
+      );
+      if (gridBlocked) return false;
+      if (fpOccluders.length === 0) return true;
+      this.eyeRaycaster.set(this.worldCamera.position, this.eyeRayDir);
+      this.eyeRaycaster.near = 0.5;
+      this.eyeRaycaster.far = dist3d - 1.5;
+      this.eyeOccScratch.length = 0;
+      this.eyeRaycaster.intersectObjects(fpOccluders, false, this.eyeOccScratch);
+      return this.eyeOccScratch.length === 0;
+    };
 
     if (cfg.showWallSegments) {
       const segs = getLocalOccluders(
@@ -4380,22 +3626,25 @@ export class GameRenderer {
         const a = b.angle - halfFovRad + (2 * halfFovRad * i) / steps;
         arcPts.push({ x: b.x + Math.cos(a) * fovRange, y: b.y + Math.sin(a) * fovRange });
       }
-      if (this.bruteFovFanBatch) {
-        const fan = this.buildDynamicFan('debugBruteFov', b.x, b.y, arcPts, false);
-        this.bruteFovFanBatch.beginFrame();
-        this.bruteFovFanBatch.addFan(
-          fan,
-          1,
-          fovRange,
-          0.5,
-          0xf97316,
-          0.08,
-          0xf97316,
-          0.08,
-          0xf97316,
-          0.08
-        );
-        this.bruteFovFanBatch.endFrame();
+      if (this.bruteFovGeom && this.bruteFovMesh) {
+        let idx = 0;
+        for (let i = 0; i < steps; i++) {
+          const p0 = arcPts[i];
+          const p1 = arcPts[i + 1];
+          this.bruteFovPosArr[idx++] = b.x;
+          this.bruteFovPosArr[idx++] = -b.y;
+          this.bruteFovPosArr[idx++] = 0.2;
+          this.bruteFovPosArr[idx++] = p0.x;
+          this.bruteFovPosArr[idx++] = -p0.y;
+          this.bruteFovPosArr[idx++] = 0.2;
+          this.bruteFovPosArr[idx++] = p1.x;
+          this.bruteFovPosArr[idx++] = -p1.y;
+          this.bruteFovPosArr[idx++] = 0.2;
+        }
+        const posAttr = this.bruteFovGeom.getAttribute('position') as THREE.BufferAttribute;
+        posAttr.needsUpdate = true;
+        this.bruteFovGeom.setDrawRange(0, steps * 3);
+        this.bruteFovMesh.visible = true;
       }
 
       this.postLinesOrange!.addSegment(b.x, b.y, arcPts[0].x, arcPts[0].y);
@@ -4445,7 +3694,6 @@ export class GameRenderer {
               : this.postLinesEmerald!;
         lineBatch.addRect(tileX + 0.5, tileY + 0.5, ts - 1, ts - 1);
 
-        // Draw centerline axis & open swing arc
         if (door.orientation === 'H') {
           this.postLinesWhite!.addSegment(tileX + 4, cy, tileX + ts - 4, cy);
         } else {
@@ -4485,7 +3733,13 @@ export class GameRenderer {
           padX: 4,
           height: 14,
         });
-        this.postSprites!.place(badge, cx, cy - ts * 0.5 - 8, { renderOrder: 6 });
+        if (!isFirstPerson || isFpPointVisible(cx, cy, 24)) {
+          this.postSprites!.place(badge, cx, isFirstPerson ? cy : cy - ts * 0.5 - 8, {
+            z: isFirstPerson ? 24 : undefined,
+            billboardQuaternion: camQ,
+            renderOrder: 6,
+          });
+        }
       }
 
       for (const st of engine.map.stairwells) {
@@ -4496,11 +3750,7 @@ export class GameRenderer {
         const stLines = st.direction === 'DOWN' ? this.postLinesCyan! : this.postLinesAmber!;
         stLines.addRect(tileX + 0.5, tileY + 0.5, ts - 1, ts - 1);
 
-        // Show exact approach vector into stairwell (local +Y_three = inward)
         const rotZ = this.structure3d?.getStairRotation(st.id) ?? 0;
-        // Three local approach inward is (0, +1) -> world2D: (-sin(-rotZ?), ...). Earlier verified:
-        // Entrance is Three (sin(rotZ), -cos(rotZ)) = world2D (sin(rotZ), cos(rotZ)).
-        // So inward vector from entrance toward stairwell center is (-sin(rotZ), -cos(rotZ)).
         const inX = -Math.sin(rotZ);
         const inY = -Math.cos(rotZ);
         const startX = st.x - inX * 28;
@@ -4522,13 +3772,22 @@ export class GameRenderer {
           padX: 4,
           height: 14,
         });
-        this.postSprites!.place(stBadge, st.x, st.y - ts * 0.5 - 8, { renderOrder: 6 });
+        if (!isFirstPerson || isFpPointVisible(st.x, st.y, 24)) {
+          this.postSprites!.place(stBadge, st.x, isFirstPerson ? st.y : st.y - ts * 0.5 - 8, {
+            z: isFirstPerson ? 24 : undefined,
+            billboardQuaternion: camQ,
+            renderOrder: 6,
+          });
+        }
       }
     }
 
     if (cfg.showBlackProbes && engine.debugProbePoints.length > 0) {
       for (let idx = 0; idx < engine.debugProbePoints.length; idx++) {
         const pt = engine.debugProbePoints[idx];
+        if (isFirstPerson && !isFpPointVisible(pt.x, pt.y, 12)) {
+          continue;
+        }
         this.postLinesEmerald!.addSegment(pt.x - 9, pt.y, pt.x - 4, pt.y);
         this.postLinesEmerald!.addSegment(pt.x + 4, pt.y, pt.x + 9, pt.y);
         this.postLinesEmerald!.addSegment(pt.x, pt.y - 9, pt.x, pt.y - 4);
@@ -4540,7 +3799,11 @@ export class GameRenderer {
           padX: 4,
           height: 14,
         });
-        this.postSprites!.place(badge, pt.x, pt.y + labelOffsetY, { renderOrder: 6 });
+        this.postSprites!.place(badge, pt.x, isFirstPerson ? pt.y : pt.y + labelOffsetY, {
+          z: isFirstPerson ? 14 : undefined,
+          billboardQuaternion: camQ,
+          renderOrder: 6,
+        });
       }
     }
   }
@@ -4556,8 +3819,8 @@ export class GameRenderer {
     height: number,
     dpr: number,
     timeSec: number,
-    litRoomPolys: RayLightPoly[],
-    bruteBeam: BruteBeamData | null
+    renderMode: DebugRenderMode,
+    incomingStairId: string | null
   ): void {
     const renderer = this.renderer!;
     const sp = this.sprites!;
@@ -4573,12 +3836,10 @@ export class GameRenderer {
     const peekRange = Math.min(600, viewWorldRadius + 28);
 
     if (this.skyDomeMesh) this.skyDomeMesh.visible = false;
-    if (this.skyLosMesh) this.skyLosMesh.visible = false;
-    if (this.skyMaskMesh) this.skyMaskMesh.visible = false;
 
     this.ensurePortalTargets(portalRadius * 2 * dpr);
 
-    // 1. Render destination world into portalTarget with 3D perspective camera matching active FOV
+    // 1. Setup portalCamera for destination stairwell
     const activeFov = CAMERA_FOV_DEG;
     const portalTanHalfFov = Math.max(0.08, Math.tan(THREE.MathUtils.degToRad(activeFov * 0.5)));
     if (this.portalCamera.fov !== activeFov) {
@@ -4591,16 +3852,25 @@ export class GameRenderer {
     this.portalCamera.lookAt(dest.x, -dest.y, 0);
     this.portalCamera.updateProjectionMatrix();
 
-    const destLitPolys = litRoomPolys.filter(
-      (lp) =>
-        lp.deck === dest.deck &&
-        Math.hypot(lp.x - dest.x, lp.y - dest.y) < lp.range + peekRange
+    // 2. Reconfigure TSL lighting & scene to destination deck/position
+    const destMoon = dest.deck === 'DECK_3';
+    this.syncShipLightingUniforms(
+      engine,
+      dest.deck,
+      renderMode,
+      timeSec,
+      portalRadius * 2,
+      portalRadius * 2,
+      zoom,
+      false,
+      1,
+      0,
+      -0.15,
+      34,
+      destMoon,
+      incomingStairId,
+      { x: dest.x, y: dest.y }
     );
-    const destBeam =
-      bruteBeam &&
-      Math.hypot(bruteBeam.ox - dest.x, bruteBeam.oy - dest.y) < bruteBeam.range + peekRange
-        ? bruteBeam
-        : null;
 
     this.structure3d?.updateForFrame(
       engine,
@@ -4609,9 +3879,10 @@ export class GameRenderer {
       dest.y,
       viewWorldRadius + 140,
       viewWorldRadius + 140,
-      null,
+      incomingStairId,
       timeSec,
       null,
+      false,
       false
     );
 
@@ -4624,14 +3895,13 @@ export class GameRenderer {
       portalRadius * 2,
       zoom,
       timeSec,
-      null,
-      destLitPolys,
-      destBeam,
-      null,
-      null,
+      incomingStairId,
+      renderMode,
+      destMoon,
       false,
-      undefined,
-      undefined,
+      viewWorldRadius + 140,
+      viewWorldRadius + 140,
+      false,
       false
     );
 
@@ -4640,58 +3910,21 @@ export class GameRenderer {
     renderer.setRenderTarget(this.portalTarget);
     renderer.render(this.worldScene, this.portalCamera);
 
-    // 2. Render destination LoS clip into portalLosTarget
-    const destSightPoly = computeVisibilityPolygon(
-      engine.map,
-      engine.doorsByTile,
-      dest.x,
-      dest.y,
-      0,
-      Math.PI * 2,
-      peekRange,
-      128
-    );
-    const plf = this.portalLosFans!;
-    plf.beginFrame();
-    this.losFans!.clear();
-    if (destSightPoly.length >= 3) {
-      const fan = this.buildDynamicFan(
-        'portalLos',
-        dest.x,
-        dest.y,
-        destSightPoly,
-        true,
-        this.getMaskCurtainOpts(engine.map.tileSize)
-      );
-      plf.addFan(fan, 1, peekRange + 100, 0.5, 0xffffff, 1, 0xffffff, 1, 0xffffff, 1);
-    }
-    plf.endFrame();
-
-    renderer.setClearColor(0x000000, 1);
-    renderer.setRenderTarget(this.portalLosTarget);
-    renderer.render(this.losScene, this.portalCamera);
-
-    // 3. Configure portalQuad in screenOverlayScene
+    // 3. Configure circular portal quad in screenOverlayScene
     if (this.portalBundle && this.portalQuad) {
-      const hasTorch = engine.player.flashlightOn && engine.player.battery > 0;
-      const roomLitNearDest = destLitPolys.some(
-        (lp) => Math.hypot(lp.x - dest.x, lp.y - dest.y) < lp.range * 0.9
-      );
-      this.portalBundle.uCenterDim.value = roomLitNearDest ? 0.05 : hasTorch ? 0.14 : 0.48;
-      this.portalBundle.uMidDim.value = roomLitNearDest ? 0.25 : hasTorch ? 0.56 : 0.8;
       this.portalBundle.uAccentColor.value.setHex(
         st.direction === 'DOWN' ? 0x38bdf8 : 0xfbbf24
       );
       this.portalBundle.uPixelSpan.value = portalRadius * 2;
-
       this.portalQuad.position.set(portalX, -portalY, 0);
       this.portalQuad.scale.set(portalRadius * 2, portalRadius * 2, 1);
       this.portalQuad.visible = true;
     }
 
-    // 4. Destination Switch LEDs & Brute Eyes in screenOverlayScene (above portal dim)
+    // 4. Destination Switch LEDs & Brute Eyes in screenOverlayScene
     const ss = this.screenSprites!;
     for (const sw of engine.map.lightSwitches) {
+      if ((engine.map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2') !== dest.deck) continue;
       const sx = portalX + (sw.x - dest.x) * zoom;
       const sy = portalY + (sw.y - dest.y) * zoom;
       if (Math.hypot(sx - portalX, sy - portalY) >= portalRadius - 8) continue;
@@ -4700,8 +3933,8 @@ export class GameRenderer {
         hasLineOfSightToEntity(engine.map, engine.doorsByTile, dest.x, dest.y, sw.x, sw.y)
       ) {
         ss.place(sp.softDisc, sx, sy, {
-          scaleX: 5 * zoom / sp.softDisc.w,
-          scaleY: 5 * zoom / sp.softDisc.h,
+          scaleX: (5 * zoom) / sp.softDisc.w,
+          scaleY: (5 * zoom) / sp.softDisc.h,
           tint: sw.isOn ? 0x34d399 : 0xf59e0b,
           opacity: sw.isOn ? 0.9 : 0.85,
           renderOrder: 1,
@@ -4815,25 +4048,34 @@ export class GameRenderer {
 
   private updateVignetteUniforms(
     engine: MonstrumGameEngine,
-    width: number,
-    height: number,
-    timeSec: number
+    timeSec: number,
+    renderMode: DebugRenderMode
   ): void {
     if (!this.vignetteBundle) return;
     const bruteDist = engine.getEffectiveBruteDistance();
     const isChasing = engine.brute.state === 'CHASE' || engine.brute.state === 'SMASH_DOOR';
+    const ts = engine.map.tileSize;
+    const bTx = Math.max(0, Math.min(engine.map.width - 1, Math.floor(engine.brute.x / ts)));
+    const bTy = Math.max(0, Math.min(engine.map.height - 1, Math.floor(engine.brute.y / ts)));
+    const sameDeck = (engine.map.deckGrid[bTy]?.[bTx] ?? 'DECK_2') === engine.getCurrentDeck();
     const prox = Math.max(0, 1 - bruteDist / 450);
+    const chaseProx = Math.max(0, 1 - bruteDist / 840);
+    const deckScale = sameDeck ? 1.0 : 0.35;
     const redBoost = isChasing
-      ? 0.28 + Math.sin(timeSec * 10) * 0.08
+      ? chaseProx > 0.04
+        ? (0.06 + 0.22 * chaseProx + Math.sin(timeSec * 10) * (0.02 + 0.05 * chaseProx)) * deckScale
+        : 0
       : prox > 0.25
-        ? (prox - 0.25) * 0.24
+        ? (prox - 0.25) * 0.22 * deckScale
         : 0;
 
-    this.vignetteBundle.uResolution.value.set(width, height);
-    this.vignetteBundle.uSteamFog.value = engine.player.steamFogAlpha;
-    this.vignetteBundle.uRedBoost.value = redBoost;
+    this.vignetteBundle.uTime.value = timeSec;
+    this.vignetteBundle.uSteamAlpha.value = engine.player.steamFogAlpha;
+    this.vignetteBundle.uDangerAlpha.value = redBoost;
     this.vignetteBundle.uSpotFlash.value = engine.spotFlashAlpha;
-    this.vignetteBundle.uVignetteIntensity.value = this.graphicsSettings.vignetteIntensity;
+    this.vignetteBundle.uEdgeIntensity.value = this.graphicsSettings.vignetteIntensity;
+    this.vignetteBundle.uDarknessAlpha.value = 0.42;
+    this.vignetteBundle.uBypass.value = renderMode === 'NORMAL' ? 0 : 1;
   }
 
   private enqueueReadback<T>(fn: () => Promise<T>): Promise<T> {
@@ -4883,7 +4125,6 @@ export class GameRenderer {
         const py = Math.round(sy * dprY);
         if (px < 0 || py < 0 || px >= pw || py >= ph) continue;
 
-        // WebGPU copyTextureToBuffer is top-down (py); WebGL2 gl.readPixels is bottom-up (ph - 1 - py)
         const readY = this.isWebGPU ? py : ph - 1 - py;
         const data = await renderer.readRenderTargetPixelsAsync(
           this.probeTarget,
@@ -4961,11 +4202,15 @@ export class GameRenderer {
     this.objects3d = null;
     this.escapes3d?.dispose();
     this.escapes3d = null;
+    this.occGrid?.dispose();
+    this.occGrid = null;
+    this.lightPacker?.dispose();
+    this.lightPacker = null;
 
     for (const ch of this.deckChunkMeshes) {
       this.worldScene.remove(ch.mesh);
       ch.geom.dispose();
-      ch.mat.dispose();
+      ch.bundle.material.dispose();
     }
     this.deckChunkMeshes = [];
     this.bakedShip?.dispose();
@@ -4980,25 +4225,12 @@ export class GameRenderer {
     }
     this.textBadgeCache.clear();
 
-    this.worldSprites?.dispose();
+    this.worldSpriteBatch?.dispose();
+    this.worldSpriteBatch = null;
     this.postSprites?.dispose();
     this.screenSprites?.dispose();
-    this.poweredWarmWallFans?.dispose();
-    this.staticWarmFans?.dispose();
-    this.worldWarmFans?.dispose();
-    this.poweredMaskWallFans?.dispose();
-    this.staticMaskFans?.dispose();
-    this.lightMaskFans?.dispose();
-    this.deckBakeWarmFans?.dispose();
-    this.deckBakeMaskFans?.dispose();
-    this.losFans?.dispose();
-    this.portalLosFans?.dispose();
 
     this.wakeLines?.dispose();
-    this.worldLinesDark?.dispose();
-    this.worldLinesSteel?.dispose();
-    this.worldLinesLight?.dispose();
-    this.worldLinesTeal?.dispose();
     this.postLinesSlate?.dispose();
     this.postLinesCyan?.dispose();
     this.postLinesAmber?.dispose();
@@ -5010,41 +4242,47 @@ export class GameRenderer {
     this.ringBatch?.dispose();
     this.ringBatch = null;
 
-    this.bruteFovFanBatch?.dispose();
-    this.bruteFovFanBatch = null;
+    if (this.bruteFovMesh) {
+      this.postScene.remove(this.bruteFovMesh);
+      this.bruteFovMesh = null;
+    }
+    this.bruteFovGeom?.dispose();
+    this.bruteFovGeom = null;
+    this.bruteFovMat?.dispose();
+    this.bruteFovMat = null;
 
     this.sceneTarget?.dispose();
-    this.losTarget?.dispose();
-    this.lightMaskTarget?.dispose();
     this.finalTarget?.dispose();
     this.bloomATarget?.dispose();
     this.bloomBTarget?.dispose();
     this.probeTarget?.dispose();
     this.portalTarget?.dispose();
-    this.portalLosTarget?.dispose();
-    this.deckWarmTarget?.dispose();
-    this.deckMaskTarget?.dispose();
     this.emptyBlackTex.dispose();
 
     this.oceanBundle?.material.dispose();
     this.skyDomeMesh?.geometry.dispose();
     this.skyDomeMat?.dispose();
-    this.skyLosMat?.dispose();
-    this.skyMaskMat?.dispose();
-    this.skyDomeTex?.dispose();
-    this.compositeBundle?.material.dispose();
     this.vignetteBundle?.material.dispose();
     this.portalBundle?.material.dispose();
     this.bloomExtractBundle?.material.dispose();
     this.bloomBlurHBundle?.material.dispose();
     this.bloomBlurVBundle?.material.dispose();
-    this.deckWarmMat?.dispose();
-    this.deckMaskMat?.dispose();
     this.screenBlitBundle?.material.dispose();
     this.readbackBlitBundle?.material.dispose();
 
     this.unitQuadGeom.dispose();
     this.ndcQuadGeom.dispose();
+
+    if (this.vmGlowstickRoot) {
+      this.viewmodelScene.remove(this.vmGlowstickRoot);
+      this.vmGlowstickRoot = null;
+    }
+    for (const g of this.vmGeoms) g.dispose();
+    this.vmGeoms = [];
+    for (const m of this.vmMaterials) m.dispose();
+    this.vmMaterials = [];
+    this.vmGlowstickAuraTex?.dispose();
+    this.vmGlowstickAuraTex = null;
 
     this.renderer?.dispose();
     this.renderer = null;

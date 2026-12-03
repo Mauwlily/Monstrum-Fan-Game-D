@@ -2,7 +2,10 @@ import * as THREE from 'three/webgpu';
 import { MonstrumGameEngine } from './engine';
 import {
   createShadedCharacterMaterial,
+  createShipWorldMaterial,
   ShadedCharacterMaterialBundle,
+  ShipLightingUniforms,
+  ShipWorldMaterialBundle,
 } from './threeTsl';
 import { ShipDeck, ShipMap } from './types';
 
@@ -339,7 +342,10 @@ export class ShipCharacters3D {
   private playerSatchelClaspBundle!: ShadedCharacterMaterialBundle;
   private playerTorchLensBundle!: ShadedCharacterMaterialBundle;
   private playerTorchGlowMesh!: THREE.Mesh;
-  private playerTorchGlowMat!: THREE.MeshBasicMaterial;
+  private playerTorchGlowBundle!: ShipWorldMaterialBundle;
+  private playerGlowstickGroup!: THREE.Group;
+  private playerGlowstickBundle!: ShadedCharacterMaterialBundle;
+  private playerGlowstickAuraBundle!: ShipWorldMaterialBundle;
 
   // Brute Rig (~44px standing, ~40px stalking hunch)
   private bruteRoot = new THREE.Group();
@@ -402,7 +408,11 @@ export class ShipCharacters3D {
   private tmpColorA = new THREE.Color();
   private tmpColorB = new THREE.Color();
 
-  constructor(private worldScene: THREE.Scene, anisotropy: number) {
+  constructor(
+    private worldScene: THREE.Scene,
+    anisotropy: number,
+    private shipUniforms: ShipLightingUniforms
+  ) {
     this.buildPlayerRig(anisotropy);
     this.buildBruteRig(anisotropy);
 
@@ -432,7 +442,10 @@ export class ShipCharacters3D {
     opts: Parameters<typeof createShadedCharacterMaterial>[0],
     allowWireframe = true
   ): ShadedCharacterMaterialBundle {
-    const bundle = createShadedCharacterMaterial(opts);
+    const bundle = createShadedCharacterMaterial({
+      ...opts,
+      shipUniforms: this.shipUniforms,
+    });
     this.sharedMaterials.push(bundle.material);
     if (allowWireframe) {
       this.wireMaterials.push(bundle.material);
@@ -440,16 +453,15 @@ export class ShipCharacters3D {
     return bundle;
   }
 
-  private makeUnshadedMat(
-    params: THREE.MeshBasicMaterialParameters
-  ): THREE.MeshBasicMaterial {
-    const m = new THREE.MeshBasicMaterial({
-      depthTest: true,
-      depthWrite: true,
-      ...params,
+  private makeWorldUnlitMat(
+    opts: Parameters<typeof createShipWorldMaterial>[1]
+  ): ShipWorldMaterialBundle {
+    const bundle = createShipWorldMaterial(this.shipUniforms, {
+      unlit: true,
+      ...opts,
     });
-    this.sharedMaterials.push(m);
-    return m;
+    this.sharedMaterials.push(bundle.material);
+    return bundle;
   }
 
   private setRenderOrderRecursive(obj: THREE.Object3D, order: number): void {
@@ -594,23 +606,48 @@ export class ShipCharacters3D {
       emissiveStrength: 0.0,
     });
 
-    const shadowMat = this.makeUnshadedMat({
+    const shadowBundle = this.makeWorldUnlitMat({
       map: shadowTex,
       transparent: true,
       opacity: 1,
       depthWrite: false,
     });
-    this.playerTorchGlowMat = this.makeUnshadedMat({
+    this.playerTorchGlowBundle = this.makeWorldUnlitMat({
       map: torchGlowTex,
+      emissiveColor: 0xfef08a,
+      emissiveStrength: 0.7,
       transparent: true,
       opacity: 0.9,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const glowstickAuraTex = this.trackTex(
+      makeSoftRadialTexture(64, [
+        [0, 'rgba(167, 243, 208, 0.95)'],
+        [0.45, 'rgba(52, 211, 153, 0.45)'],
+        [1, 'rgba(16, 185, 129, 0)'],
+      ])
+    );
+    this.playerGlowstickBundle = this.makeShadedMat({
+      color: 0x34d399,
+      roughness: 0.25,
+      metalness: 0.1,
+      emissiveColor: 0x10b981,
+      emissiveStrength: 1.25,
+    });
+    this.playerGlowstickAuraBundle = this.makeWorldUnlitMat({
+      map: glowstickAuraTex,
+      emissiveColor: 0x34d399,
+      emissiveStrength: 0.75,
+      transparent: true,
+      opacity: 0.85,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
 
     // 1. Contact floor shadow
     const shadowGeom = this.trackGeom(new THREE.PlaneGeometry(24, 28));
-    this.playerShadow = new THREE.Mesh(shadowGeom, shadowMat);
+    this.playerShadow = new THREE.Mesh(shadowGeom, shadowBundle.material);
     this.playerShadow.position.set(-0.8, 0, 0.25);
     this.playerRoot.add(this.playerShadow);
 
@@ -898,6 +935,27 @@ export class ShipCharacters3D {
     lHand.position.set(0.2, 0, -5.5);
     this.playerLeftElbow.add(lElbow, lFore, lHand);
 
+    // Held activated chemical glowstick in left hand
+    this.playerGlowstickGroup = new THREE.Group();
+    this.playerGlowstickGroup.position.set(0.3, 0.2, -5.8);
+    const gsTubeGeom = this.trackGeom(new THREE.CylinderGeometry(0.75, 0.75, 7.6, 10));
+    gsTubeGeom.rotateX(Math.PI / 2);
+    const gsTube = new THREE.Mesh(gsTubeGeom, this.playerGlowstickBundle.material);
+    gsTube.position.set(0, 0, -2.8);
+    const gsCapGeom = this.trackGeom(new THREE.CylinderGeometry(0.85, 0.85, 1.3, 10));
+    gsCapGeom.rotateX(Math.PI / 2);
+    const gsCap = new THREE.Mesh(gsCapGeom, gloveMat);
+    gsCap.position.set(0, 0, 1.1);
+    const gsAuraGeom = this.trackGeom(new THREE.PlaneGeometry(11, 11));
+    const gsAuraA = new THREE.Mesh(gsAuraGeom, this.playerGlowstickAuraBundle.material);
+    gsAuraA.position.set(0, 0, -3.6);
+    const gsAuraB = new THREE.Mesh(gsAuraGeom, this.playerGlowstickAuraBundle.material);
+    gsAuraB.position.set(0, 0, -3.6);
+    gsAuraB.rotation.x = Math.PI * 0.5;
+    this.playerGlowstickGroup.add(gsTube, gsCap, gsAuraA, gsAuraB);
+    this.playerGlowstickGroup.visible = false;
+    this.playerLeftElbow.add(this.playerGlowstickGroup);
+
     this.playerRightArm.position.set(0.2, -9.4, 9.9);
     this.playerSpine.add(this.playerRightArm);
     const rSh = new THREE.Mesh(shoulderGeom, jacketMat);
@@ -938,10 +996,10 @@ export class ShipCharacters3D {
     const torchGlowGeom = this.trackGeom(new THREE.PlaneGeometry(11, 11));
     const glowRoot = new THREE.Group();
     glowRoot.position.set(0, 0, -9.0);
-    const glowPlaneA = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowMat);
-    const glowPlaneB = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowMat);
+    const glowPlaneA = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowBundle.material);
+    const glowPlaneB = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowBundle.material);
     glowPlaneB.rotation.y = Math.PI * 0.5;
-    const glowPlaneC = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowMat);
+    const glowPlaneC = new THREE.Mesh(torchGlowGeom, this.playerTorchGlowBundle.material);
     glowPlaneC.rotation.x = Math.PI * 0.5;
     glowRoot.add(glowPlaneA, glowPlaneB, glowPlaneC);
     glowRoot.visible = false;
@@ -1088,7 +1146,7 @@ export class ShipCharacters3D {
       emissiveStrength: 1.15,
     });
 
-    const shadowMat = this.makeUnshadedMat({
+    const shadowBundle = this.makeWorldUnlitMat({
       map: shadowTex,
       transparent: true,
       opacity: 1,
@@ -1098,7 +1156,7 @@ export class ShipCharacters3D {
     // 1. Wide heavy floor shadow
     this.bruteShadow = new THREE.Mesh(
       this.trackGeom(new THREE.PlaneGeometry(38, 48)),
-      shadowMat
+      shadowBundle.material
     );
     this.bruteShadow.position.set(-1.5, 0, 0.25);
     this.bruteRoot.add(this.bruteShadow);
@@ -1664,9 +1722,22 @@ export class ShipCharacters3D {
       );
     }
 
+    const hasGlowstick = engine.isSelectedGlowstickLit();
+    const glowLife = engine.getSelectedGlowstickLife() ?? 0;
     const leftArmSwing = stride * (p.crouching ? 0.25 : p.sprinting ? 0.65 : 0.45);
-    this.playerLeftArm.rotation.set(-0.08, leftArmSwing - spinePitch * 0.45, 0);
-    this.playerLeftElbow.rotation.y = -0.32 - cb * 0.35 - Math.max(0, -leftArmSwing) * 0.4;
+    const leftAimLift = hasGlowstick ? -0.72 + leftArmSwing * 0.25 : leftArmSwing;
+    this.playerLeftArm.rotation.set(-0.08, leftAimLift - spinePitch * 0.45, 0);
+    this.playerLeftElbow.rotation.y = hasGlowstick
+      ? -0.55 - cb * 0.2
+      : -0.32 - cb * 0.35 - Math.max(0, -leftArmSwing) * 0.4;
+
+    this.playerGlowstickGroup.visible = hasGlowstick;
+    if (hasGlowstick) {
+      const fadeFactor = glowLife < 8 ? 0.45 + 0.55 * (glowLife / 8) : 1.0;
+      const pulse = 0.92 + 0.08 * Math.sin(timeSec * 8);
+      this.playerGlowstickBundle.uEmissiveStrength.value = 1.25 * fadeFactor * pulse;
+      this.playerGlowstickAuraBundle.uOpacity.value = 0.8 * fadeFactor * pulse;
+    }
 
     const hasLight = p.flashlightOn && p.battery > 0;
     const rightAimLift = hasLight ? -0.92 : -0.45;
@@ -1680,7 +1751,7 @@ export class ShipCharacters3D {
         lowBatFlicker < 0.7 ? 0x948c4f : 0xfef08a
       );
       this.playerTorchLensBundle.uEmissiveStrength.value = 0.9 * lowBatFlicker;
-      this.playerTorchGlowMat.opacity = 0.85 * lowBatFlicker;
+      this.playerTorchGlowBundle.uOpacity.value = 0.85 * lowBatFlicker;
       this.playerTorchGlowMesh.visible = true;
     } else {
       this.playerTorchLensBundle.uTint.value.setHex(0x1e293b);

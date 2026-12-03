@@ -305,6 +305,9 @@ export const GameHud: React.FC<GameHudProps> = ({
             const itemId = hud.inventory[slotIdx];
             const meta = itemId ? ITEM_CATALOG[itemId] : null;
             const selected = hud.selectedSlot === slotIdx;
+            const glowLife =
+              itemId === 'GLOWSTICK' ? (hud.inventoryGlowstickLives?.[slotIdx] ?? null) : null;
+            const isGlowLit = glowLife !== null && glowLife > 0;
             const isEscapePart =
               meta?.category === 'LIFEBOAT_PART' ||
               meta?.category === 'HELI_PART' ||
@@ -323,31 +326,51 @@ export const GameHud: React.FC<GameHudProps> = ({
                 }}
                 title={
                   meta
-                    ? `${meta.name}: ${meta.description} (Press G to drop)`
+                    ? isGlowLit
+                      ? `${meta.name} (LIT ${Math.ceil(glowLife)}s — Hold slot to light, Press G to drop)`
+                      : `${meta.name}: ${meta.description} (Press G to drop)`
                     : `Empty Slot ${slotIdx + 1}`
                 }
-                className={`flex h-11 sm:h-12 flex-col items-start justify-between rounded border px-1.5 py-1 sm:px-2 sm:py-1.5 text-left transition-colors cursor-pointer shrink-0 ${
+                className={`relative flex h-11 sm:h-12 flex-col items-start justify-between overflow-hidden rounded border px-1.5 py-1 sm:px-2 sm:py-1.5 text-left transition-colors cursor-pointer shrink-0 ${
                   hud.maxInventorySlots > 4 ? 'w-12 sm:w-[68px]' : 'w-14 sm:w-20'
                 } ${
                   selected
-                    ? 'border-orange-400 bg-slate-800/90 text-white'
-                    : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-700'
+                    ? isGlowLit
+                      ? 'border-emerald-400 bg-emerald-950/55 text-emerald-100'
+                      : 'border-orange-400 bg-slate-800/90 text-white'
+                    : isGlowLit
+                      ? 'border-emerald-700/80 bg-emerald-950/30 text-emerald-200 hover:border-emerald-500/80'
+                      : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-700'
                 }`}
               >
-                <div className="flex w-full items-center justify-between">
+                <div className="flex w-full items-center justify-between gap-1">
                   <span className="font-mono-num text-[10px] text-slate-500">{slotIdx + 1}</span>
-                  {meta && (
-                    <span
-                      className="h-1.5 w-1.5 rounded-xs"
-                      style={{
-                        backgroundColor: isEscapePart ? meta.color : '#94a3b8',
-                      }}
-                    />
+                  {isGlowLit ? (
+                    <span className="font-mono-num text-[9px] font-semibold text-emerald-300">
+                      {Math.ceil(glowLife)}s
+                    </span>
+                  ) : (
+                    meta && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-xs"
+                        style={{
+                          backgroundColor: isEscapePart ? meta.color : '#94a3b8',
+                        }}
+                      />
+                    )
                   )}
                 </div>
                 <span className="w-full truncate text-[10px] sm:text-[11px] font-medium">
-                  {meta ? meta.shortName : 'Empty'}
+                  {meta ? (isGlowLit ? 'Glow [LIT]' : meta.shortName) : 'Empty'}
                 </span>
+                {isGlowLit && (
+                  <div className="pointer-events-none absolute right-0 bottom-0 left-0 h-0.5 bg-slate-900">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-100"
+                      style={{ width: `${Math.min(100, Math.max(0, (glowLife / 65) * 100))}%` }}
+                    />
+                  </div>
+                )}
               </button>
             );
           })}

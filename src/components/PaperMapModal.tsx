@@ -300,7 +300,7 @@ export const PaperMapModal: React.FC<PaperMapModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center bg-black/78 px-4 backdrop-blur-sm"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-black/88 px-4"
       role="dialog"
       aria-label="Vessel Deck Schematic"
     >

@@ -115,7 +115,7 @@ export const EscapeJournalModal: React.FC<EscapeJournalModalProps> = ({ hud, onC
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center bg-black/78 px-4 backdrop-blur-sm"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-black/88 px-4"
       role="dialog"
       aria-label="Escape Field Journal"
     >

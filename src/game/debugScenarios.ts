@@ -506,6 +506,7 @@ export function applyDebugScenarioToEngine(
   p.battery = 100;
   p.stamina = 100;
   p.inventory = ['GLOWSTICK'];
+  p.inventoryGlowstickLife = [null];
   p.maxInventorySlots = 4;
   p.hasBackpack = false;
   p.selectedSlot = 0;
@@ -848,6 +849,7 @@ export function applyDebugScenarioToEngine(
       p.isMoving = true;
       p.walkPhase = 1.25; // Mid-stride boot & arm swing pose
       p.inventory = ['GLOWSTICK', 'FLARE', 'BOLT_CUTTERS'];
+      p.inventoryGlowstickLife = [null, null, null];
       engine.zoom = 1.55;
       engine.targetZoom = 1.55;
 
@@ -893,6 +895,7 @@ export function applyDebugScenarioToEngine(
     p.hasBackpack = true;
     p.maxInventorySlots = 6;
     p.inventory = ['IGNITION_KEY', 'FLARE', 'GLOWSTICK', 'BOLT_CUTTERS'];
+    p.inventoryGlowstickLife = [null, null, null, null];
     engine.escape.heliParts = ['AVIATION_FUEL', 'ROTOR_FUSE'];
     engine.escape.heliChainsRemaining = 4;
     engine.escape.heliChainCutProgress = 0;
@@ -933,6 +936,7 @@ export function applyDebugScenarioToEngine(
     p.hasBackpack = false;
     p.maxInventorySlots = 4;
     p.inventory = ['FLARE', 'GLOWSTICK', 'BATTERY_PACK', 'BOLT_CUTTERS'];
+    p.inventoryGlowstickLife = [null, null, null, null];
     engine.escape.lifeboatParts = ['HULL_PATCH', 'WINCH_CRANK', 'MARINE_BATTERY'];
     engine.escape.lifeboatState = 'READY';
     engine.escape.lifeboatActivationProgress = 1;

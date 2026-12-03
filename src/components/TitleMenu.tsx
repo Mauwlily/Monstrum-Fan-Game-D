@@ -702,7 +702,7 @@ export const TitleMenu: React.FC<TitleMenuProps> = ({
             e.stopPropagation();
             setActiveDossier(null);
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/88 p-4"
         >
           <div
             onClick={(e) => {

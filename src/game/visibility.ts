@@ -276,7 +276,7 @@ function intersectRaySegment(
   if (t < 0 || t > maxDist) return null;
 
   const u = (qpx * dy - qpy * dx) / denom;
-  if (u < -1e-5 || u > 1 + 1e-5) return null;
+  if (u < -1e-7 || u > 1 + 1e-7) return null;
 
   return t;
 }
@@ -411,8 +411,9 @@ export function computeVisibilityPolygon(
 
   const clampedSweep = Math.min(Math.PI * 2, Math.max(0.01, sweepAngle));
   const TWO_PI = Math.PI * 2;
+  const isFullCircle = clampedSweep >= TWO_PI - 1e-4;
   const cornerReach = maxDist * 1.18 + pad;
-  const deltas: number[] = [0, clampedSweep];
+  const deltas: number[] = isFullCircle ? [0] : [0, clampedSweep];
 
   const stepCount = Math.max(16, rayCount);
   for (let i = 1; i < stepCount; i++) {
@@ -424,9 +425,13 @@ export function computeVisibilityPolygon(
     if (dist > cornerReach || dist < 1e-4) return;
     const base = Math.atan2(vy - y, vx - x);
     for (let k = -1; k <= 1; k++) {
-      const a = base + k * 0.00028;
+      const a = base + k * 0.00006;
       const d = (((a - startAngle) % TWO_PI) + TWO_PI) % TWO_PI;
-      if (d <= clampedSweep + 1e-5) {
+      if (isFullCircle) {
+        if (d > 1e-5 && d < TWO_PI - 1e-5) {
+          deltas.push(d);
+        }
+      } else if (d <= clampedSweep + 1e-5) {
         deltas.push(Math.min(clampedSweep, d));
       }
     }
@@ -960,6 +965,8 @@ interface CachedLightEntry {
   rayCount: number;
   ceilingCapZ?: number;
   curtainCeilingCapZ?: number;
+  doorHeight?: number;
+  hasCanCapCeiling?: boolean;
   nearbyDoors: Door[];
   doorHash1: number;
   doorHash2: number;
@@ -1031,6 +1038,8 @@ export class LightPolygonCache {
 
     const wantFloorCeilingCap = curtainOpts?.ceilingCapZ;
     const wantCurtainCeilingCap = curtainCeilingCapZ ?? curtainOpts?.ceilingCapZ;
+    const wantDoorHeight = curtainOpts?.doorHeight;
+    const wantHasCanCap = Boolean(curtainOpts?.canCapCeiling);
 
     const existing = this.entries.get(key);
     const sameParams =
@@ -1039,7 +1048,9 @@ export class LightPolygonCache {
       existing.y === y &&
       existing.range === range &&
       existing.rayCount === rayCount &&
-      existing.ceilingCapZ === wantFloorCeilingCap;
+      existing.ceilingCapZ === wantFloorCeilingCap &&
+      existing.doorHeight === wantDoorHeight &&
+      existing.hasCanCapCeiling === wantHasCanCap;
 
     const nearbyDoors = sameParams
       ? existing.nearbyDoors
@@ -1123,6 +1134,8 @@ export class LightPolygonCache {
       rayCount,
       ceilingCapZ: wantFloorCeilingCap,
       curtainCeilingCapZ: wantCurtainCeilingCap,
+      doorHeight: wantDoorHeight,
+      hasCanCapCeiling: wantHasCanCap,
       nearbyDoors,
       doorHash1: h1,
       doorHash2: h2,

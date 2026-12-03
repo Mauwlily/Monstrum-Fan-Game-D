@@ -1,4 +1,4 @@
-export const GAME_VERSION = '0.3.2';
+export const GAME_VERSION = '0.3.3';
 
 export const WALL_HEIGHT_RATIO = 1.25;
 export const DOOR_HEIGHT_PX = 46;
@@ -382,7 +382,7 @@ export const ITEM_CATALOG: Record<ItemId, ItemMeta> = {
     name: 'Chemical Glowstick',
     shortName: 'Glowstick',
     category: 'TOOL',
-    description: 'Drop silent cold light without draining battery.',
+    description: 'Crack to glow while held in your active slot; press G to drop lit on deck.',
     color: '#34d399',
   },
   FLARE: {
@@ -601,6 +601,7 @@ export interface RaycastInteractTarget {
   hitZ: number;
   hitDist: number;
   item?: ItemId;
+  fromCursorRaycast?: boolean;
 }
 
 export interface RaycastDebugInfo {
@@ -772,6 +773,7 @@ export interface PlayerState {
   openPaperMapDeck: ShipDeck | null;
   openPaperMapStandPos: { x: number; y: number; deck: ShipDeck } | null;
   inventory: ItemId[];
+  inventoryGlowstickLife: (number | null)[];
   maxInventorySlots: number;
   hasBackpack: boolean;
   selectedSlot: number;
@@ -917,6 +919,8 @@ export interface HudSnapshot {
   currentRoom: RoomName;
   shipArchetype: ShipArchetype;
   inventory: ItemId[];
+  inventoryGlowstickLives: (number | null)[];
+  selectedGlowstickLit: boolean;
   maxInventorySlots: number;
   hasBackpack: boolean;
   selectedSlot: number;

@@ -1,5 +1,9 @@
 import * as THREE from 'three/webgpu';
-import { createShadedCharacterMaterial, ShadedCharacterMaterialBundle } from './threeTsl';
+import {
+  createShadedCharacterMaterial,
+  ShadedCharacterMaterialBundle,
+  ShipLightingUniforms,
+} from './threeTsl';
 import { ItemId } from './types';
 
 function makeBox(w: number, d: number, h: number): THREE.BoxGeometry {
@@ -44,9 +48,9 @@ export class Item3DLibrary {
   private matRubberBlack: ShadedCharacterMaterialBundle;
   private matFlareGlow: ShadedCharacterMaterialBundle;
 
-  constructor() {
+  constructor(shipUniforms?: ShipLightingUniforms) {
     const reg = (opts: Parameters<typeof createShadedCharacterMaterial>[0]) => {
-      const b = createShadedCharacterMaterial(opts);
+      const b = createShadedCharacterMaterial({ ...opts, shipUniforms });
       this.sharedMaterials.push(b);
       return b;
     };

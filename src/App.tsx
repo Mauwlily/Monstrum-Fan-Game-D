@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { DebugPanel, DebugTelemetry, ProbeReading } from './components/DebugPanel';
 import { EscapeCutsceneModal } from './components/EscapeCutsceneModal';
 import { EscapeJournalModal } from './components/EscapeJournalModal';
@@ -14,6 +15,7 @@ import {
   loadGraphicsSettings,
   saveGraphicsSettings,
 } from './game/graphicsSettings';
+import { isTileWalkable } from './game/mapGen';
 import { GameRenderer } from './game/renderer';
 import {
   BruteTuningNumbers,
@@ -57,6 +59,7 @@ declare global {
       toggleJournal: () => void;
       dropSelectedItem: () => void;
       selectSlot: (idx: number) => void;
+      useSelectedItem: () => void;
       getEscapeInfo: () => {
         heliPos: { tx: number; ty: number; x: number; y: number };
         lifeboatPos: { tx: number; ty: number; x: number; y: number };
@@ -241,6 +244,14 @@ declare global {
       probePixelsAsync: () => Promise<ProbeReading[]>;
       captureCanvasDataUrl: () => string | null;
       captureCanvasDataUrlAsync: () => Promise<string | null>;
+      teleportRandomSpot: (deckFilter?: ShipDeck | 'ANY') => {
+        deck: ShipDeck;
+        room: string;
+        tileType: string;
+        x: number;
+        y: number;
+        yawDeg: number;
+      } | null;
     };
   }
 }
@@ -308,6 +319,45 @@ export default function App() {
     lastY: number;
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, lastX: 0, lastY: 0, moved: false });
+  const intentionalUnlockRef = useRef(false);
+  const justPausedByLockReleaseAtRef = useRef(0);
+
+  const exitFpPointerLock = useCallback(() => {
+    if (document.pointerLockElement) {
+      intentionalUnlockRef.current = true;
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        intentionalUnlockRef.current = false;
+      }
+    }
+  }, []);
+
+  const tryRequestFpPointerLock = useCallback(() => {
+    const engine = engineRef.current;
+    const canvas = canvasRef.current;
+    if (!engine || !canvas) return;
+    const isFpLive =
+      engine.viewMode === 'FIRST_PERSON' &&
+      !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+    if (
+      !isFpLive ||
+      statusRef.current !== 'PLAYING' ||
+      debugOpenRef.current ||
+      engine.journalOpen ||
+      engine.player.openPaperMapDeck !== null ||
+      engine.isEnded()
+    ) {
+      return;
+    }
+    if (document.pointerLockElement === canvas) return;
+    intentionalUnlockRef.current = false;
+    try {
+      void Promise.resolve(canvas.requestPointerLock?.()).catch(() => {});
+    } catch {
+      // Ignore rejected pointer lock in restricted/headless contexts
+    }
+  }, []);
 
   useEffect(() => {
     statusRef.current = status;
@@ -407,13 +457,22 @@ export default function App() {
         difficulty,
         audio,
         {
-          onHudUpdate: (snapshot) => setHud(snapshot),
+          onHudUpdate: (snapshot) => {
+            if (snapshot.paperMapDeck !== null || snapshot.journalOpen) {
+              exitFpPointerLock();
+            }
+            setHud(snapshot);
+          },
           onGameOver: (stats) => {
+            exitFpPointerLock();
             setRunStats(stats);
+            statusRef.current = 'GAME_OVER';
             setStatus('GAME_OVER');
           },
           onVictory: (stats) => {
+            exitFpPointerLock();
             setRunStats(stats);
+            statusRef.current = 'VICTORY_CUTSCENE';
             setStatus('VICTORY_CUTSCENE');
           },
         },
@@ -429,13 +488,36 @@ export default function App() {
       engine.debugConfig.cameraFovDeg = gfx.cameraFovDeg;
       engine.debugConfig.enabled = openDebugAfter || debugOpenRef.current;
       engineRef.current = engine;
-      setRunStats(null);
+
+      const applyStartState = () => {
+        setRunStats(null);
+        if (openDebugAfter) {
+          debugOpenRef.current = true;
+          setDebugOpen(true);
+        }
+        statusRef.current = 'PLAYING';
+        setStatus('PLAYING');
+      };
       if (openDebugAfter) {
-        setDebugOpen(true);
+        applyStartState();
+      } else {
+        flushSync(applyStartState);
       }
-      setStatus('PLAYING');
+
+      if (activeViewMode === 'FIRST_PERSON' && !openDebugAfter && !debugOpenRef.current) {
+        tryRequestFpPointerLock();
+      }
     },
-    [bruteTuning, customTuningActive, difficulty, getAudio, muted, seedInput]
+    [
+      bruteTuning,
+      customTuningActive,
+      difficulty,
+      exitFpPointerLock,
+      getAudio,
+      muted,
+      seedInput,
+      tryRequestFpPointerLock,
+    ]
   );
 
   const buildDebugTelemetry = useCallback((probes: ProbeReading[]): DebugTelemetry | null => {
@@ -714,6 +796,110 @@ export default function App() {
     };
   }, [renderImmediateFrame, syncDebugTelemetry]);
 
+  const teleportRandomInDebug = useCallback(
+    (deckFilter?: ShipDeck | 'ANY') => {
+      const engine = engineRef.current;
+      if (!engine) return null;
+      const { map } = engine;
+      const ts = map.tileSize;
+      const effectiveFilter =
+        deckFilter && deckFilter !== 'ANY'
+          ? deckFilter
+          : !deckFilter && engine.debugConfig.debugDeckOverride !== 'AUTO'
+            ? engine.debugConfig.debugDeckOverride
+            : null;
+      const yMin = effectiveFilter ? map.deckBounds[effectiveFilter].y1 : 0;
+      const yMax = effectiveFilter ? map.deckBounds[effectiveFilter].y2 : map.height - 1;
+      const occupiedTiles = new Set<number>();
+      for (const h of map.hidingSpots) occupiedTiles.add(h.ty * map.width + h.tx);
+      for (const c of map.containers) occupiedTiles.add(c.ty * map.width + c.tx);
+      for (const s of map.stairwells) occupiedTiles.add(s.ty * map.width + s.tx);
+      for (const f of map.fuseSockets) occupiedTiles.add(f.ty * map.width + f.tx);
+      for (const pr of map.props) {
+        if (!pr.blocking) continue;
+        for (let dy = 0; dy < pr.th; dy++) {
+          for (let dx = 0; dx < pr.tw; dx++) {
+            occupiedTiles.add((pr.ty + dy) * map.width + (pr.tx + dx));
+          }
+        }
+      }
+      const candidates: Array<{ tx: number; ty: number }> = [];
+      for (let ty = yMin; ty <= yMax; ty++) {
+        for (let tx = 0; tx < map.width; tx++) {
+          const t = map.tiles[ty][tx];
+          if (!isTileWalkable(t)) continue;
+          const idx = ty * map.width + tx;
+          if (engine.doorsByTile.has(idx) || occupiedTiles.has(idx)) continue;
+          candidates.push({ tx, ty });
+        }
+      }
+      if (candidates.length === 0) return null;
+      const pick = candidates[Math.floor(Math.random() * candidates.length)];
+      const wx = (pick.tx + 0.5) * ts;
+      const wy = (pick.ty + 0.5) * ts;
+
+      // Pick the direction with the longest walkable sightline so camera doesn't face directly into an adjacent wall
+      let bestYawDeg = 0;
+      let bestClear = -1;
+      for (let a = 0; a < 360; a += 30) {
+        const rad = (a * Math.PI) / 180;
+        let clear = 0;
+        for (let step = 1; step <= 8; step++) {
+          const sx = Math.floor((wx + Math.cos(rad) * step * ts * 0.7) / ts);
+          const sy = Math.floor((wy + Math.sin(rad) * step * ts * 0.7) / ts);
+          const st = map.tiles[sy]?.[sx] ?? 'VOID';
+          if (!isTileWalkable(st)) break;
+          clear = step;
+        }
+        if (clear > bestClear) {
+          bestClear = clear;
+          bestYawDeg = a;
+        }
+      }
+
+      engine.player.hidingSpotId = null;
+      engine.player.peekingSpotId = null;
+      engine.player.peekingDoorId = null;
+      engine.player.peekingStairId = null;
+      engine.player.climbingStairId = null;
+      engine.player.x = wx;
+      engine.player.y = wy;
+      engine.cameraX = wx;
+      engine.cameraY = wy;
+      engine.player.angle = (bestYawDeg * Math.PI) / 180;
+      engine.fpPitchDeg = -3;
+      if (engine.debugConfig.freeCamEnabled) {
+        engine.debugConfig.freeCamX = wx;
+        engine.debugConfig.freeCamY = wy;
+      }
+
+      const renderer = rendererRef.current;
+      if (renderer?.isInitialized()) {
+        const isFpLive =
+          engine.viewMode === 'FIRST_PERSON' &&
+          !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+        renderer.updatePointerHover(
+          engine,
+          isFpLive ? window.innerWidth * 0.5 : engine.mouseScreenX,
+          isFpLive ? window.innerHeight * 0.5 : engine.mouseScreenY,
+          window.innerWidth,
+          window.innerHeight
+        );
+      }
+      renderImmediateFrame();
+      syncDebugTelemetry();
+      return {
+        deck: map.deckGrid[pick.ty]?.[pick.tx] ?? 'DECK_2',
+        room: map.roomGrid[pick.ty]?.[pick.tx] ?? 'Unknown',
+        tileType: map.tiles[pick.ty][pick.tx],
+        x: wx,
+        y: wy,
+        yawDeg: bestYawDeg,
+      };
+    },
+    [renderImmediateFrame, syncDebugTelemetry]
+  );
+
   const handleStepDebugFrame = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -747,6 +933,7 @@ export default function App() {
   }, [renderImmediateFrame, syncDebugTelemetry]);
 
   const returnToTitle = useCallback(() => {
+    exitFpPointerLock();
     try {
       audioRef.current?.dispose();
     } catch (err) {
@@ -767,8 +954,9 @@ export default function App() {
     setHud(null);
     setDebugOpen(false);
     setDebugTelemetry(null);
+    statusRef.current = 'TITLE_MENU';
     setStatus('TITLE_MENU');
-  }, []);
+  }, [exitFpPointerLock]);
 
   // Ensure initial telemetry populates immediately whenever DebugPanel is toggled open
   useEffect(() => {
@@ -991,10 +1179,13 @@ export default function App() {
         const renderer = rendererRef.current;
         if (!engine) return;
         if (renderer?.isInitialized()) {
+          const isFpLive =
+            engine.viewMode === 'FIRST_PERSON' &&
+            !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
           renderer.updatePointerHover(
             engine,
-            engine.mouseScreenX,
-            engine.mouseScreenY,
+            isFpLive ? window.innerWidth * 0.5 : engine.mouseScreenX,
+            isFpLive ? window.innerHeight * 0.5 : engine.mouseScreenY,
             window.innerWidth,
             window.innerHeight
           );
@@ -1035,6 +1226,13 @@ export default function App() {
         if (!engine) return;
         engine.selectSlot(idx);
         renderImmediateFrame();
+      },
+      useSelectedItem: () => {
+        const engine = engineRef.current;
+        if (!engine) return;
+        engine.useSelectedItem();
+        renderImmediateFrame();
+        syncDebugTelemetry();
       },
       getEscapeInfo: () => {
         const engine = engineRef.current;
@@ -1163,6 +1361,19 @@ export default function App() {
         engine.player.y = y;
         engine.cameraX = x;
         engine.cameraY = y;
+        const renderer = rendererRef.current;
+        if (renderer?.isInitialized()) {
+          const isFpLive =
+            engine.viewMode === 'FIRST_PERSON' &&
+            !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+          renderer.updatePointerHover(
+            engine,
+            isFpLive ? window.innerWidth * 0.5 : engine.mouseScreenX,
+            isFpLive ? window.innerHeight * 0.5 : engine.mouseScreenY,
+            window.innerWidth,
+            window.innerHeight
+          );
+        }
         renderImmediateFrame();
         syncDebugTelemetry();
       },
@@ -1507,6 +1718,7 @@ export default function App() {
         renderImmediateFrame();
         return (await rendererRef.current?.capturePngDataUrlAsync()) ?? null;
       },
+      teleportRandomSpot: (deckFilter?: ShipDeck | 'ANY') => teleportRandomInDebug(deckFilter),
     };
     return () => {
       delete window.__monstrumDebug;
@@ -1521,19 +1733,47 @@ export default function App() {
     renderImmediateFrame,
     startNewRun,
     syncDebugTelemetry,
+    teleportRandomInDebug,
     toggleNearestDoorInDebug,
   ]);
 
-  // Pointer lock lifecycle for First-Person FPS look
+  // Pointer lock lifecycle for First-Person FPS look + clean Esc pause
   useEffect(() => {
     const onPointerLockChange = () => {
       const locked =
         canvasRef.current !== null && document.pointerLockElement === canvasRef.current;
       const engine = engineRef.current;
+      if (locked) {
+        intentionalUnlockRef.current = false;
+        fpDragLookRef.current.active = false;
+      }
       if (engine) {
         engine.setPointerLocked(locked);
         if (!locked) {
           engine.holdingInteract = false;
+          fpDragLookRef.current.active = false;
+        }
+      }
+      if (!locked) {
+        const wasIntentional = intentionalUnlockRef.current;
+        intentionalUnlockRef.current = false;
+        const isFpLive =
+          engine !== null &&
+          engine.viewMode === 'FIRST_PERSON' &&
+          !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+        if (
+          !wasIntentional &&
+          isFpLive &&
+          statusRef.current === 'PLAYING' &&
+          !debugOpenRef.current &&
+          !engine.journalOpen &&
+          engine.player.openPaperMapDeck === null &&
+          !engine.isEnded()
+        ) {
+          engine.keys.clear();
+          justPausedByLockReleaseAtRef.current = performance.now();
+          statusRef.current = 'PAUSED';
+          setStatus('PAUSED');
         }
       }
     };
@@ -1549,10 +1789,10 @@ export default function App() {
       debugOpen ||
       Boolean(hud?.journalOpen) ||
       hud?.paperMapDeck !== null;
-    if (shouldReleaseLock && document.pointerLockElement) {
-      document.exitPointerLock?.();
+    if (shouldReleaseLock) {
+      exitFpPointerLock();
     }
-  }, [status, debugOpen, hud?.journalOpen, hud?.paperMapDeck]);
+  }, [status, debugOpen, hud?.journalOpen, hud?.paperMapDeck, exitFpPointerLock]);
 
   // Keyboard & mouse handlers
   useEffect(() => {
@@ -1561,18 +1801,33 @@ export default function App() {
         if (statusRef.current === 'PLAYING') {
           const eng = engineRef.current;
           if (eng?.player.openPaperMapDeck !== null && eng?.player.openPaperMapDeck !== undefined) {
-            eng.closePaperMap(true);
+            flushSync(() => {
+              eng.closePaperMap(true);
+            });
+            tryRequestFpPointerLock();
             return;
           }
           if (eng?.journalOpen) {
-            eng.toggleJournal();
+            flushSync(() => {
+              eng.toggleJournal();
+            });
+            tryRequestFpPointerLock();
             return;
           }
+          exitFpPointerLock();
+          statusRef.current = 'PAUSED';
           setStatus('PAUSED');
           return;
         }
         if (statusRef.current === 'PAUSED') {
-          setStatus('PLAYING');
+          if (performance.now() - justPausedByLockReleaseAtRef.current < 250) {
+            return;
+          }
+          flushSync(() => {
+            statusRef.current = 'PLAYING';
+            setStatus('PLAYING');
+          });
+          tryRequestFpPointerLock();
           return;
         }
       }
@@ -1580,7 +1835,17 @@ export default function App() {
       if ((e.code === 'F9' || e.code === 'Backquote') && statusRef.current === 'PLAYING') {
         if (devModeUnlockedRef.current) {
           e.preventDefault();
-          setDebugOpen((prev) => !prev);
+          const nextOpen = !debugOpenRef.current;
+          if (nextOpen) {
+            exitFpPointerLock();
+          }
+          flushSync(() => {
+            debugOpenRef.current = nextOpen;
+            setDebugOpen(nextOpen);
+          });
+          if (!nextOpen) {
+            tryRequestFpPointerLock();
+          }
         }
         return;
       }
@@ -1603,7 +1868,16 @@ export default function App() {
 
       if (!e.repeat) {
         if (e.code === 'KeyJ') {
-          engine.toggleJournal();
+          const closingJournal = engine.journalOpen;
+          if (!closingJournal) {
+            exitFpPointerLock();
+          }
+          flushSync(() => {
+            engine.toggleJournal();
+          });
+          if (closingJournal) {
+            tryRequestFpPointerLock();
+          }
         } else if (e.code === 'KeyF') {
           engine.toggleFlashlight();
         } else if (e.code === 'KeyC' || e.code === 'ControlLeft' || e.code === 'ControlRight') {
@@ -1676,19 +1950,17 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('wheel', onWheel);
     };
-  }, [toggleMute]);
+  }, [exitFpPointerLock, toggleMute, tryRequestFpPointerLock]);
 
   useEffect(() => {
     return () => {
-      if (document.pointerLockElement) {
-        document.exitPointerLock?.();
-      }
+      exitFpPointerLock();
       audioRef.current?.dispose();
       rendererRef.current?.dispose();
       rendererRef.current = null;
       activeCanvasRef.current = null;
     };
-  }, []);
+  }, [exitFpPointerLock]);
 
   if (status === 'TITLE_MENU') {
     return (
@@ -1856,11 +2128,8 @@ export default function App() {
                   lastY: e.clientY,
                   moved: false,
                 };
-                try {
-                  void Promise.resolve(canvasRef.current?.requestPointerLock?.()).catch(() => {});
-                } catch {
-                  // Ignore rejected pointer lock in restricted/iframe contexts
-                }
+                tryRequestFpPointerLock();
+                return;
               }
             } else {
               engine.mouseScreenX = e.clientX;
@@ -1909,9 +2178,28 @@ export default function App() {
           showDebugButton={devModeUnlocked}
           debugOpen={debugOpen}
           onToggleMute={toggleMute}
-          onToggleDebug={() => setDebugOpen((prev) => !prev)}
-          onToggleJournal={() => engineRef.current?.toggleJournal()}
-          onPause={() => setStatus('PAUSED')}
+          onToggleDebug={() => {
+            const nextOpen = !debugOpenRef.current;
+            if (nextOpen) exitFpPointerLock();
+            flushSync(() => {
+              debugOpenRef.current = nextOpen;
+              setDebugOpen(nextOpen);
+            });
+            if (!nextOpen) tryRequestFpPointerLock();
+          }}
+          onToggleJournal={() => {
+            const opening = !engineRef.current?.journalOpen;
+            if (opening) exitFpPointerLock();
+            flushSync(() => {
+              engineRef.current?.toggleJournal();
+            });
+            if (!opening) tryRequestFpPointerLock();
+          }}
+          onPause={() => {
+            exitFpPointerLock();
+            statusRef.current = 'PAUSED';
+            setStatus('PAUSED');
+          }}
           onSelectSlot={(idx) => engineRef.current?.selectSlot(idx)}
           onUseSelected={() => engineRef.current?.useSelectedItem()}
           onDropSelected={() => engineRef.current?.dropSelectedItem()}
@@ -1922,9 +2210,12 @@ export default function App() {
         <EscapeJournalModal
           hud={hud}
           onClose={() => {
-            if (engineRef.current?.journalOpen) {
-              engineRef.current.toggleJournal();
-            }
+            flushSync(() => {
+              if (engineRef.current?.journalOpen) {
+                engineRef.current.toggleJournal();
+              }
+            });
+            tryRequestFpPointerLock();
           }}
         />
       )}
@@ -1935,7 +2226,12 @@ export default function App() {
           initialDeck={hud.paperMapDeck}
           standPos={hud.paperMapStandPos}
           devModeUnlocked={devModeUnlocked}
-          onClose={() => engineRef.current?.closePaperMap(true)}
+          onClose={() => {
+            flushSync(() => {
+              engineRef.current?.closePaperMap(true);
+            });
+            tryRequestFpPointerLock();
+          }}
         />
       )}
 
@@ -1944,7 +2240,13 @@ export default function App() {
           config={engineRef.current.debugConfig}
           telemetry={debugTelemetry}
           lastCaptureUrl={lastCaptureUrl}
-          onClose={() => setDebugOpen(false)}
+          onClose={() => {
+            flushSync(() => {
+              debugOpenRef.current = false;
+              setDebugOpen(false);
+            });
+            tryRequestFpPointerLock();
+          }}
           onLoadScenario={handleLoadScenario}
           onUpdateConfig={handleUpdateDebugConfig}
           onRestartWithViewMode={(mode) => {
@@ -1959,6 +2261,9 @@ export default function App() {
           }}
           onToggleNearestDoor={() => {
             toggleNearestDoorInDebug();
+          }}
+          onTeleportRandom={() => {
+            teleportRandomInDebug();
           }}
           onCaptureScreenshot={() => {
             void handleCaptureScreenshot();
@@ -1978,7 +2283,13 @@ export default function App() {
           onChangeGraphicsSettings={handleChangeGraphicsSettings}
           onResetGraphicsSettings={handleResetGraphicsSettings}
           rendererBackend={rendererRef.current?.getBackendLabel()}
-          onResume={() => setStatus('PLAYING')}
+          onResume={() => {
+            flushSync(() => {
+              statusRef.current = 'PLAYING';
+              setStatus('PLAYING');
+            });
+            tryRequestFpPointerLock();
+          }}
           onRestart={() => startNewRun(true)}
           onMainMenu={returnToTitle}
         />

@@ -257,6 +257,7 @@ export class MonstrumGameEngine {
       openPaperMapDeck: null,
       openPaperMapStandPos: null,
       inventory: ['GLOWSTICK'], // Start with 1 glowstick; 4 slots by default (+2 via Backpack)
+      inventoryGlowstickLife: [null],
       maxInventorySlots: 4,
       hasBackpack: false,
       selectedSlot: 0,
@@ -506,6 +507,7 @@ export class MonstrumGameEngine {
     this.updateContainers(clampedDt);
     this.updateSteamPipes(clampedDt);
     this.updateDroppedLights(clampedDt);
+    this.updateInventoryGlowsticks(clampedDt);
     this.updatePlayer(clampedDt, canvasWidth, canvasHeight);
     this.updateEscapeActivations(clampedDt);
     if (!this.debugConfig.freezeAi) {
@@ -747,6 +749,65 @@ export class MonstrumGameEngine {
       if (l.life <= 0) {
         this.droppedLights.splice(i, 1);
       }
+    }
+  }
+
+  public isSelectedGlowstickLit(): boolean {
+    const p = this.player;
+    const item = p.inventory[p.selectedSlot];
+    const life = p.inventoryGlowstickLife[p.selectedSlot];
+    return item === 'GLOWSTICK' && typeof life === 'number' && life > 0;
+  }
+
+  public getSelectedGlowstickLife(): number | null {
+    const p = this.player;
+    const item = p.inventory[p.selectedSlot];
+    const life = p.inventoryGlowstickLife[p.selectedSlot];
+    if (item === 'GLOWSTICK' && typeof life === 'number' && life > 0) {
+      return life;
+    }
+    return null;
+  }
+
+  private pushInventoryItem(item: ItemId, glowLife: number | null = null): void {
+    this.player.inventory.push(item);
+    this.player.inventoryGlowstickLife.push(glowLife);
+  }
+
+  private removeInventorySlot(idx: number): void {
+    const p = this.player;
+    if (idx < 0 || idx >= p.inventory.length) return;
+    p.inventory.splice(idx, 1);
+    p.inventoryGlowstickLife.splice(idx, 1);
+    if (p.selectedSlot >= p.inventory.length) {
+      p.selectedSlot = Math.max(0, p.inventory.length - 1);
+    }
+  }
+
+  private updateInventoryGlowsticks(dt: number): void {
+    const p = this.player;
+    let changed = false;
+    for (let i = p.inventory.length - 1; i >= 0; i--) {
+      if (p.inventory[i] !== 'GLOWSTICK') {
+        if (p.inventoryGlowstickLife[i] !== null && p.inventoryGlowstickLife[i] !== undefined) {
+          p.inventoryGlowstickLife[i] = null;
+        }
+        continue;
+      }
+      const life = p.inventoryGlowstickLife[i];
+      if (typeof life === 'number') {
+        const next = life - dt;
+        if (next <= 0) {
+          this.removeInventorySlot(i);
+          this.showToast('Chemical glowstick burned out.');
+          changed = true;
+        } else {
+          p.inventoryGlowstickLife[i] = next;
+        }
+      }
+    }
+    if (changed) {
+      this.emitHud();
     }
   }
 
@@ -1243,10 +1304,7 @@ export class MonstrumGameEngine {
         if (this.escape.lifeboatPartProgress >= 1) {
           this.escape.lifeboatPartProgress = 0;
           const idx = p.inventory.indexOf(heldLifePart);
-          if (idx !== -1) p.inventory.splice(idx, 1);
-          if (p.selectedSlot >= p.inventory.length) {
-            p.selectedSlot = Math.max(0, p.inventory.length - 1);
-          }
+          if (idx !== -1) this.removeInventorySlot(idx);
           this.escape.lifeboatParts.push(heldLifePart);
           this.audio.playRepairComplete();
           this.emitNoise(
@@ -1395,10 +1453,7 @@ export class MonstrumGameEngine {
         if (this.escape.heliPartProgress >= 1) {
           this.escape.heliPartProgress = 0;
           const idx = p.inventory.indexOf(heldHeliPart);
-          if (idx !== -1) p.inventory.splice(idx, 1);
-          if (p.selectedSlot >= p.inventory.length) {
-            p.selectedSlot = Math.max(0, p.inventory.length - 1);
-          }
+          if (idx !== -1) this.removeInventorySlot(idx);
           this.escape.heliParts.push(heldHeliPart);
           this.audio.playRepairComplete();
           this.emitNoise(
@@ -1488,10 +1543,7 @@ export class MonstrumGameEngine {
         if (this.escape.submarinePartProgress >= 1) {
           this.escape.submarinePartProgress = 0;
           const idx = p.inventory.indexOf(heldSubPart);
-          if (idx !== -1) p.inventory.splice(idx, 1);
-          if (p.selectedSlot >= p.inventory.length) {
-            p.selectedSlot = Math.max(0, p.inventory.length - 1);
-          }
+          if (idx !== -1) this.removeInventorySlot(idx);
           this.escape.submarineParts.push(heldSubPart);
           this.audio.playRepairComplete();
           this.emitNoise(
@@ -3453,7 +3505,25 @@ export class MonstrumGameEngine {
     const itemId = p.inventory[slot];
     if (!itemId) return;
 
-    p.inventory.splice(slot, 1);
+    const glowLife = p.inventoryGlowstickLife[slot];
+    this.removeInventorySlot(slot);
+
+    if (itemId === 'GLOWSTICK' && typeof glowLife === 'number' && glowLife > 0) {
+      this.droppedLights.push({
+        id: this.nextId++,
+        x: p.x,
+        y: p.y,
+        type: 'GLOWSTICK',
+        life: glowLife,
+        maxLife: 65,
+        lureTimer: 0,
+      });
+      this.audio.playItemDrop();
+      this.showToast('Dropped lit chemical glowstick.');
+      this.emitHud();
+      return;
+    }
+
     this.worldPickups.push({
       id: this.nextId++,
       x: p.x + Math.cos(p.angle) * 14,
@@ -3461,9 +3531,6 @@ export class MonstrumGameEngine {
       deck: this.getCurrentDeck(),
       item: itemId,
     });
-    if (p.selectedSlot >= p.inventory.length) {
-      p.selectedSlot = Math.max(0, p.inventory.length - 1);
-    }
     this.audio.playItemDrop();
     this.showToast(`Dropped ${ITEM_CATALOG[itemId].name}.`);
     this.emitHud();
@@ -3502,22 +3569,20 @@ export class MonstrumGameEngine {
 
     if (itemId === 'BATTERY_PACK') {
       p.battery = Math.min(p.maxBattery, p.battery + 55);
-      p.inventory.splice(slot, 1);
+      this.removeInventorySlot(slot);
       this.audio.playItemPickup();
       this.showToast('Battery recharged (+55%).');
     } else if (itemId === 'GLOWSTICK') {
-      this.droppedLights.push({
-        id: this.nextId++,
-        x: p.x,
-        y: p.y,
-        type: 'GLOWSTICK',
-        life: 65,
-        maxLife: 65,
-        lureTimer: 0,
-      });
-      p.inventory.splice(slot, 1);
-      this.audio.playFlashlightClick();
-      this.showToast('Cracked & dropped chemical glowstick.');
+      const activeLife = p.inventoryGlowstickLife[slot];
+      if (typeof activeLife === 'number' && activeLife > 0) {
+        this.showToast(
+          `Glowstick already lit (${Math.ceil(activeLife)}s left) — press G to drop on deck.`
+        );
+      } else {
+        p.inventoryGlowstickLife[slot] = 65;
+        this.audio.playFlashlightClick();
+        this.showToast('Cracked glowstick — lights while slot is selected (G to drop lit).');
+      }
     } else if (itemId === 'FLARE') {
       const throwDist = 110;
       let fx = p.x + Math.cos(p.angle) * throwDist;
@@ -3545,11 +3610,11 @@ export class MonstrumGameEngine {
       });
       this.audio.playFlareIgnite(fx - p.x);
       this.emitNoise(fx, fy, 680, 'rgba(251, 113, 133, 0.7)', true, 0.9);
-      p.inventory.splice(slot, 1);
+      this.removeInventorySlot(slot);
       this.showToast('Flare ignited — Brute lured toward light!');
     } else if (itemId === 'FIRE_EXTINGUISHER') {
       this.audio.playExtinguisherBlast();
-      p.inventory.splice(slot, 1);
+      this.removeInventorySlot(slot);
       for (let i = 0; i < 24; i++) {
         const spread = p.angle + (Math.random() - 0.5) * 0.7;
         const spd = 120 + Math.random() * 190;
@@ -3664,7 +3729,7 @@ export class MonstrumGameEngine {
             this.audio.playBackpackEquip();
             this.showToast('Equipped Crew Backpack (+2 inventory slots — 6 total)!');
           } else if (p.inventory.length < p.maxInventorySlots) {
-            p.inventory.push(pickedItem);
+            this.pushInventoryItem(pickedItem, null);
             c.item = null;
             this.audio.playItemPickup();
             this.showToast(
@@ -3738,7 +3803,7 @@ export class MonstrumGameEngine {
         this.audio.playBackpackEquip();
         this.showToast('Equipped Crew Backpack (+2 inventory slots, 6 total)!');
       } else if (p.inventory.length < p.maxInventorySlots) {
-        p.inventory.push(pickup.item);
+        this.pushInventoryItem(pickup.item, null);
         const idx = this.worldPickups.findIndex((w) => w.id === pickup.id);
         if (idx !== -1) this.worldPickups.splice(idx, 1);
         this.audio.playItemPickup();
@@ -3772,10 +3837,7 @@ export class MonstrumGameEngine {
       } else {
         const fuseIdx = p.inventory.indexOf('MASTER_FUSE');
         if (fuseIdx !== -1) {
-          p.inventory.splice(fuseIdx, 1);
-          if (p.selectedSlot >= p.inventory.length) {
-            p.selectedSlot = Math.max(0, p.inventory.length - 1);
-          }
+          this.removeInventorySlot(fuseIdx);
           socket.hasFuse = true;
           this.poweredDecks[socket.deck] = true;
           for (const sw of this.map.lightSwitches) {
@@ -3907,6 +3969,343 @@ export class MonstrumGameEngine {
     }
 
     this.emitHud();
+  }
+
+  /**
+   * Top-Down only invisible proximity interaction aura (larger radius for Doors & Escape routes,
+   * smaller radius for pickups, switches, containers, hiding spots, stairwells, fuse panels, and paper maps).
+   */
+  public resolveTopDownAuraTarget(): RaycastInteractTarget | null {
+    if (this.viewMode !== 'TOP_DOWN') return null;
+    const p = this.player;
+    if (
+      this.ended ||
+      p.hidingSpotId !== null ||
+      p.climbingStairId !== null ||
+      this.journalOpen ||
+      p.openPaperMapDeck !== null
+    ) {
+      return null;
+    }
+
+    const pDeck = this.getCurrentDeck();
+    let best: RaycastInteractTarget | null = null;
+    let bestScore = Infinity;
+
+    const consider = (cand: RaycastInteractTarget, score: number) => {
+      if (score < bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    };
+
+    // --- Large Aura: Escape Routes (84px .. 98px) ---
+    if (pDeck === 'DECK_2') {
+      const dLife = Math.hypot(this.map.lifeboatPos.x - p.x, this.map.lifeboatPos.y - p.y);
+      if (
+        dLife <= 84 &&
+        hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, this.map.lifeboatPos.x, this.map.lifeboatPos.y)
+      ) {
+        consider(
+          {
+            kind: 'ESCAPE_LIFEBOAT',
+            targetId: 'LIFEBOAT',
+            ownerKey: 'ESCAPE_LIFEBOAT',
+            dist: dLife,
+            inReach: true,
+            hasLos: true,
+            hitX: this.map.lifeboatPos.x,
+            hitY: this.map.lifeboatPos.y,
+            hitZ: 18,
+            hitDist: dLife,
+            fromCursorRaycast: false,
+          },
+          dLife
+        );
+      }
+    }
+
+    if (pDeck === 'DECK_3') {
+      const dHeli = Math.hypot(this.map.heliPos.x - p.x, this.map.heliPos.y - p.y);
+      if (
+        dHeli <= 88 &&
+        hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, this.map.heliPos.x, this.map.heliPos.y)
+      ) {
+        const chains = this.escape.heliChainsRemaining;
+        const hasCutters = p.inventory.includes('BOLT_CUTTERS');
+        const selectedItem = p.inventory[p.selectedSlot];
+        const selectedIsHeliPart = selectedItem
+          ? ITEM_CATALOG[selectedItem].category === 'HELI_PART' &&
+            !this.escape.heliParts.includes(selectedItem)
+          : false;
+        const heldHeli = this.getHeldPartForRoute('HELI');
+        const preferChain =
+          chains > 0 && hasCutters && (selectedItem === 'BOLT_CUTTERS' || !selectedIsHeliPart || !heldHeli);
+        consider(
+          {
+            kind: 'ESCAPE_HELI',
+            targetId: 'HELI',
+            subTarget: preferChain ? 'CHAIN' : 'HULL',
+            ownerKey: 'ESCAPE_HELI',
+            dist: dHeli,
+            inReach: true,
+            hasLos: true,
+            hitX: this.map.heliPos.x,
+            hitY: this.map.heliPos.y,
+            hitZ: 20,
+            hitDist: dHeli,
+            fromCursorRaycast: false,
+          },
+          dHeli
+        );
+      }
+    }
+
+    if (pDeck === 'DECK_1') {
+      const dSubDock = Math.hypot(this.map.submarinePos.x - p.x, this.map.submarinePos.y - p.y);
+      const dSubLever = Math.hypot(
+        this.map.submarinePos.leverX - p.x,
+        this.map.submarinePos.leverY - p.y
+      );
+      const leverOk =
+        dSubLever <= 84 &&
+        hasLineOfSightToEntity(
+          this.map,
+          this.doorsByTile,
+          p.x,
+          p.y,
+          this.map.submarinePos.leverX,
+          this.map.submarinePos.leverY
+        );
+      const dockOk =
+        dSubDock <= 98 &&
+        hasLineOfSightToEntity(
+          this.map,
+          this.doorsByTile,
+          p.x,
+          p.y,
+          this.map.submarinePos.x,
+          this.map.submarinePos.y
+        );
+      if (leverOk || dockOk) {
+        const useLever =
+          leverOk && (!dockOk || this.escape.submarineParts.length === 3 || dSubLever <= dSubDock);
+        const chosenDist = useLever ? dSubLever : dSubDock;
+        consider(
+          {
+            kind: 'ESCAPE_SUBMARINE',
+            targetId: useLever ? 'SUB_LEVER' : 'SUB_DOCK',
+            subTarget: useLever ? 'LEVER' : 'DOCK',
+            ownerKey: useLever ? 'ESCAPE_SUBMARINE:LEVER' : 'ESCAPE_SUBMARINE:DOCK',
+            dist: chosenDist,
+            inReach: true,
+            hasLos: true,
+            hitX: useLever ? this.map.submarinePos.leverX : this.map.submarinePos.x,
+            hitY: useLever ? this.map.submarinePos.leverY : this.map.submarinePos.y,
+            hitZ: useLever ? 18 : 12,
+            hitDist: chosenDist,
+            fromCursorRaycast: false,
+          },
+          chosenDist
+        );
+      }
+    }
+
+    // --- Large Aura: Doors (74px) ---
+    const ts = this.map.tileSize;
+    for (const d of this.map.doors) {
+      if (d.isBroken) continue;
+      if ((this.map.deckGrid[d.ty]?.[d.tx] ?? pDeck) !== pDeck) continue;
+      const cx = (d.tx + 0.5) * ts;
+      const cy = (d.ty + 0.5) * ts;
+      const dist = Math.hypot(cx - p.x, cy - p.y);
+      if (dist > 74) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, cx, cy)) continue;
+      const score = d.isOpen && p.isMoving && !p.crouching ? Math.max(0, dist - 8) : dist;
+      consider(
+        {
+          kind: 'DOOR',
+          targetId: d.id,
+          ownerKey: `DOOR:${d.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: cx,
+          hitY: cy,
+          hitZ: 20,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        score
+      );
+    }
+
+    // --- Smaller Aura: All Other Interactables (42px .. 46px) ---
+    for (const wp of this.worldPickups) {
+      if (wp.deck !== pDeck) continue;
+      const dist = Math.hypot(wp.x - p.x, wp.y - p.y);
+      if (dist > 42) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, wp.x, wp.y)) continue;
+      consider(
+        {
+          kind: 'PICKUP',
+          targetId: String(wp.id),
+          ownerKey: `PICKUP:${wp.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: wp.x,
+          hitY: wp.y,
+          hitZ: 8,
+          hitDist: dist,
+          item: wp.item,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const c of this.map.containers) {
+      if ((this.map.deckGrid[c.ty]?.[c.tx] ?? pDeck) !== pDeck) continue;
+      const dist = Math.hypot(c.x - p.x, c.y - p.y);
+      if (dist > 46) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, c.x, c.y)) continue;
+      const takingItem = c.isOpen && c.item !== null;
+      consider(
+        {
+          kind: takingItem ? 'CONTAINER_ITEM' : 'CONTAINER',
+          targetId: c.id,
+          ownerKey: `CONTAINER:${c.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: c.x,
+          hitY: c.y,
+          hitZ: 14,
+          hitDist: dist,
+          item: c.item ?? undefined,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const sw of this.map.lightSwitches) {
+      if ((this.map.deckGrid[sw.ty]?.[sw.tx] ?? pDeck) !== pDeck) continue;
+      const dist = Math.hypot(sw.x - p.x, sw.y - p.y);
+      if (dist > 42) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, sw.x, sw.y)) continue;
+      consider(
+        {
+          kind: 'LIGHT_SWITCH',
+          targetId: sw.id,
+          ownerKey: `LIGHT_SWITCH:${sw.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: sw.x,
+          hitY: sw.y,
+          hitZ: 22,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const s of this.map.hidingSpots) {
+      if (s.deck !== pDeck) continue;
+      const dist = Math.hypot(s.x - p.x, s.y - p.y);
+      if (dist > 44) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, s.x, s.y)) continue;
+      consider(
+        {
+          kind: 'HIDING',
+          targetId: s.id,
+          ownerKey: `HIDING:${s.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: s.x,
+          hitY: s.y,
+          hitZ: 14,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const st of this.map.stairwells) {
+      if (st.deck !== pDeck) continue;
+      const dist = Math.hypot(st.x - p.x, st.y - p.y);
+      if (dist > 46) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, st.x, st.y)) continue;
+      consider(
+        {
+          kind: 'STAIRWELL',
+          targetId: st.id,
+          ownerKey: `STAIRWELL:${st.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: st.x,
+          hitY: st.y,
+          hitZ: 8,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const fs of this.map.fuseSockets) {
+      if (fs.deck !== pDeck) continue;
+      const dist = Math.hypot(fs.x - p.x, fs.y - p.y);
+      if (dist > 46) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, fs.x, fs.y)) continue;
+      consider(
+        {
+          kind: 'FUSE_SOCKET',
+          targetId: fs.id,
+          ownerKey: `FUSE_SOCKET:${fs.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: fs.x,
+          hitY: fs.y,
+          hitZ: 18,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    for (const stand of this.map.paperMaps) {
+      if (stand.deck !== pDeck) continue;
+      const dist = Math.hypot(stand.x - p.x, stand.y - p.y);
+      if (dist > 46) continue;
+      if (!hasLineOfSightToEntity(this.map, this.doorsByTile, p.x, p.y, stand.x, stand.y)) continue;
+      consider(
+        {
+          kind: 'PAPER_MAP',
+          targetId: stand.id,
+          ownerKey: `PAPER_MAP:${stand.id}`,
+          dist,
+          inReach: true,
+          hasLos: true,
+          hitX: stand.x,
+          hitY: stand.y,
+          hitZ: 16,
+          hitDist: dist,
+          fromCursorRaycast: false,
+        },
+        dist
+      );
+    }
+
+    return best;
   }
 
   public findNearestInteractable():
@@ -4686,6 +5085,8 @@ export class MonstrumGameEngine {
       currentRoom: this.getCurrentRoom(),
       shipArchetype: this.map.archetype,
       inventory: [...this.player.inventory],
+      inventoryGlowstickLives: [...this.player.inventoryGlowstickLife],
+      selectedGlowstickLit: this.isSelectedGlowstickLit(),
       maxInventorySlots: this.player.maxInventorySlots,
       hasBackpack: this.player.hasBackpack,
       selectedSlot: this.player.selectedSlot,

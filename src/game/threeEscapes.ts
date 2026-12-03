@@ -1,6 +1,12 @@
 import * as THREE from 'three/webgpu';
 import { MonstrumGameEngine } from './engine';
-import { createShadedCharacterMaterial, ShadedCharacterMaterialBundle } from './threeTsl';
+import {
+  createShadedCharacterMaterial,
+  createShipWorldMaterial,
+  ShadedCharacterMaterialBundle,
+  ShipLightingUniforms,
+  ShipWorldMaterialBundle,
+} from './threeTsl';
 import { RaycastInteractTarget, ShipDeck, ShipMap } from './types';
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -601,7 +607,7 @@ export class ShipEscapes3D {
   private matCanopy: ShadedCharacterMaterialBundle;
   private matCavity: ShadedCharacterMaterialBundle;
   private matChainLink: ShadedCharacterMaterialBundle;
-  private matShadow: THREE.MeshBasicMaterial;
+  private matShadowBundle: ShipWorldMaterialBundle;
   private hitProxyMat: THREE.MeshBasicMaterial;
 
   // --- DECK 3: HELIDECK ---
@@ -619,7 +625,7 @@ export class ShipEscapes3D {
   private heliNavStbdMat: ShadedCharacterMaterialBundle;
   private heliRotorHub = new THREE.Group();
   private heliTailRotor = new THREE.Group();
-  private heliRotorBlurMat: THREE.MeshBasicMaterial;
+  private heliRotorBlurBundle: ShipWorldMaterialBundle;
   private heliRotorBlurDisc!: THREE.Mesh;
   private heliChains: HeliChainVisual[] = [];
   private heliHitMesh!: THREE.Mesh;
@@ -659,9 +665,9 @@ export class ShipEscapes3D {
   private subLeverRoot = new THREE.Group();
   private subPoolStatusMat: ShadedCharacterMaterialBundle;
   private subWaterTex: THREE.CanvasTexture;
-  private subWaterMat: THREE.MeshBasicMaterial;
+  private subWaterBundle: ShipWorldMaterialBundle;
   private subWaterMesh!: THREE.Mesh;
-  private subWakeRingMat: THREE.MeshBasicMaterial;
+  private subWakeRingBundle: ShipWorldMaterialBundle;
   private subWakeRing!: THREE.Mesh;
   private subHullGroup = new THREE.Group();
   private subPropellerGroup = new THREE.Group();
@@ -687,16 +693,19 @@ export class ShipEscapes3D {
   private tmpV1 = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
 
-  constructor(map: ShipMap, worldScene: THREE.Scene) {
+  private shipUniforms: ShipLightingUniforms;
+
+  constructor(map: ShipMap, worldScene: THREE.Scene, shipUniforms: ShipLightingUniforms) {
     this.map = map;
     this.worldScene = worldScene;
+    this.shipUniforms = shipUniforms;
 
     const regTex = <T extends THREE.Texture>(t: T): T => {
       this.sharedTexs.push(t);
       return t;
     };
     const regMat = (opts: Parameters<typeof createShadedCharacterMaterial>[0]) => {
-      const b = createShadedCharacterMaterial(opts);
+      const b = createShadedCharacterMaterial({ ...opts, shipUniforms: this.shipUniforms });
       this.sharedMats.push(b);
       return b;
     };
@@ -711,8 +720,9 @@ export class ShipEscapes3D {
     const texGauge = regTex(createConsoleGaugeTexture());
     this.subWaterTex = regTex(createMoonpoolWaterTexture());
 
-    this.matShadow = new THREE.MeshBasicMaterial({
+    this.matShadowBundle = createShipWorldMaterial(this.shipUniforms, {
       map: texShadow,
+      unlit: true,
       transparent: true,
       opacity: 0.72,
       depthWrite: false,
@@ -725,7 +735,7 @@ export class ShipEscapes3D {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.basicMats.push(this.matShadow, this.hitProxyMat);
+    this.basicMats.push(this.matShadowBundle.material, this.hitProxyMat);
 
     this.matSteelDark = regMat({ color: 0x1b2432, roughness: 0.68, metalness: 0.52 });
     this.matSteelMid = regMat({ color: 0x475569, roughness: 0.52, metalness: 0.64 });
@@ -795,14 +805,15 @@ export class ShipEscapes3D {
       emissiveColor: 0x22c55e,
       emissiveStrength: 0,
     });
-    this.heliRotorBlurMat = new THREE.MeshBasicMaterial({
+    this.heliRotorBlurBundle = createShipWorldMaterial(this.shipUniforms, {
       color: 0xcbd5e1,
+      unlit: true,
       transparent: true,
       opacity: 0,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.basicMats.push(this.heliRotorBlurMat);
+    this.basicMats.push(this.heliRotorBlurBundle.material);
 
     this.boatStatusLedMat = regMat({
       color: 0x38bdf8,
@@ -826,26 +837,32 @@ export class ShipEscapes3D {
       emissiveColor: 0x0d9488,
       emissiveStrength: 0.35,
     });
-    this.subWaterMat = new THREE.MeshBasicMaterial({
+    this.subWaterBundle = createShipWorldMaterial(this.shipUniforms, {
       map: this.subWaterTex,
       color: 0xffffff,
+      emissiveColor: 0x0d9488,
+      emissiveStrength: 0.22,
+      unlit: true,
       transparent: true,
       opacity: 0.78,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.basicMats.push(this.subWaterMat);
+    this.basicMats.push(this.subWaterBundle.material);
 
     const texWakeFoam = regTex(createWakeFoamTexture());
-    this.subWakeRingMat = new THREE.MeshBasicMaterial({
+    this.subWakeRingBundle = createShipWorldMaterial(this.shipUniforms, {
       map: texWakeFoam,
       color: 0xffffff,
+      emissiveColor: 0x5eead4,
+      emissiveStrength: 0.2,
+      unlit: true,
       transparent: true,
       opacity: 0.45,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.basicMats.push(this.subWakeRingMat);
+    this.basicMats.push(this.subWakeRingBundle.material);
 
     this.subDiveKeyMat = regMat({
       color: 0x334155,
@@ -907,6 +924,7 @@ export class ShipEscapes3D {
       map: texPad,
       roughness: 0.72,
       metalness: 0.28,
+      shipUniforms: this.shipUniforms,
     });
     this.sharedMats.push(matPadDeck);
 
@@ -929,7 +947,7 @@ export class ShipEscapes3D {
     padStatusRing.position.z = 1.6;
     const heliContactShadow = new THREE.Mesh(
       this.g(new THREE.CircleGeometry(54, 32)),
-      this.matShadow
+      this.matShadowBundle.material
     );
     heliContactShadow.position.set(-4, 0, 1.7);
     padCenter.add(padBevelRim, padDeck, padStatusRing, heliContactShadow);
@@ -951,6 +969,7 @@ export class ShipEscapes3D {
         metalness: 0.2,
         emissiveColor: 0xf59e0b,
         emissiveStrength: 0,
+        shipUniforms: this.shipUniforms,
       });
       this.sharedMats.push(sMat);
       this.heliStrobeMats.push(sMat);
@@ -1274,7 +1293,7 @@ export class ShipEscapes3D {
 
     this.heliRotorBlurDisc = new THREE.Mesh(
       this.g(new THREE.RingGeometry(12, 62, 48)),
-      this.heliRotorBlurMat
+      this.heliRotorBlurBundle.material
     );
     this.heliRotorBlurDisc.position.set(2, 0, 46.8);
     this.heliRotorBlurDisc.visible = false;
@@ -1521,7 +1540,7 @@ export class ShipEscapes3D {
 
     const boatShadow = new THREE.Mesh(
       this.g(new THREE.CircleGeometry(36, 28)),
-      this.matShadow
+      this.matShadowBundle.material
     );
     boatShadow.scale.set(1.4, 0.72, 1);
     boatShadow.position.set(gantryX, gantryY + outDir * 6, 1.9);
@@ -1904,13 +1923,13 @@ export class ShipEscapes3D {
     // Animated Abyssal Ocean Water + Wake Ring
     this.subWaterMesh = new THREE.Mesh(
       this.g(new THREE.PlaneGeometry(poolW - 2, poolH - 2)),
-      this.subWaterMat
+      this.subWaterBundle.material
     );
     this.subWaterMesh.position.set(0, 0, -5.0);
 
     this.subWakeRing = new THREE.Mesh(
       this.g(new THREE.PlaneGeometry(118, 224)),
-      this.subWakeRingMat
+      this.subWakeRingBundle.material
     );
     this.subWakeRing.position.set(0, 0, -4.4);
 
@@ -2258,7 +2277,7 @@ export class ShipEscapes3D {
     this.subLeverRoot.position.set(subPos.leverX, -subPos.leverY, 0);
     const leverShadow = new THREE.Mesh(
       this.g(new THREE.CircleGeometry(20, 24)),
-      this.matShadow
+      this.matShadowBundle.material
     );
     leverShadow.position.set(0, 0, 0.25);
 
@@ -2342,45 +2361,101 @@ export class ShipEscapes3D {
     this.worldScene.add(this.subLeverRoot);
   }
 
-  public getRaycastTargets(activeDeck: ShipDeck): THREE.Object3D[] {
+  public getRaycastTargets(
+    activeDeck: ShipDeck,
+    nearX?: number,
+    nearY?: number,
+    maxRange = 460
+  ): THREE.Object3D[] {
     this.raycastHitMeshes.length = 0;
+    const hasFilter = nearX !== undefined && nearY !== undefined;
     if (activeDeck === 'DECK_3' && this.heliRoot.visible) {
-      for (let i = 0; i < this.heliChains.length; i++) {
-        if (this.heliChains[i].hitMesh.visible) {
-          this.raycastHitMeshes.push(this.heliChains[i].hitMesh);
+      if (
+        !hasFilter ||
+        (Math.abs(this.map.heliPos.x - nearX!) <= maxRange &&
+          Math.abs(this.map.heliPos.y - nearY!) <= maxRange)
+      ) {
+        for (let i = 0; i < this.heliChains.length; i++) {
+          if (this.heliChains[i].hitMesh.visible) {
+            this.raycastHitMeshes.push(this.heliChains[i].hitMesh);
+          }
         }
+        this.raycastHitMeshes.push(this.heliHitMesh);
       }
-      this.raycastHitMeshes.push(this.heliHitMesh);
     } else if (activeDeck === 'DECK_2' && this.boatRoot.visible) {
-      this.raycastHitMeshes.push(this.boatHullHitMesh, this.boatHitMesh);
+      if (
+        !hasFilter ||
+        (Math.abs(this.map.lifeboatPos.x - nearX!) <= maxRange &&
+          Math.abs(this.map.lifeboatPos.y - nearY!) <= maxRange)
+      ) {
+        this.raycastHitMeshes.push(this.boatHullHitMesh, this.boatHitMesh);
+      }
     } else if (activeDeck === 'DECK_1') {
-      if (this.subRoot.visible) {
+      if (
+        this.subRoot.visible &&
+        (!hasFilter ||
+          (Math.abs(this.map.submarinePos.x - nearX!) <= maxRange &&
+            Math.abs(this.map.submarinePos.y - nearY!) <= maxRange))
+      ) {
         this.raycastHitMeshes.push(this.subHullHitMesh, this.subDockHitMesh);
       }
-      if (this.subLeverRoot.visible) {
+      if (
+        this.subLeverRoot.visible &&
+        (!hasFilter ||
+          (Math.abs(this.map.submarinePos.leverX - nearX!) <= maxRange &&
+            Math.abs(this.map.submarinePos.leverY - nearY!) <= maxRange))
+      ) {
         this.raycastHitMeshes.push(this.subLeverHitMesh);
       }
     }
     return this.raycastHitMeshes;
   }
 
-  public getRaycastOccluders(activeDeck: ShipDeck): THREE.Object3D[] {
+  public getRaycastOccluders(
+    activeDeck: ShipDeck,
+    nearX?: number,
+    nearY?: number,
+    maxRange = 460
+  ): THREE.Object3D[] {
     this.raycastOccluderMeshes.length = 0;
+    const hasFilter = nearX !== undefined && nearY !== undefined;
     if (activeDeck === 'DECK_3' && this.heliRoot.visible) {
-      for (let i = 0; i < this.heliOccluderMeshes.length; i++) {
-        this.raycastOccluderMeshes.push(this.heliOccluderMeshes[i]);
+      if (
+        !hasFilter ||
+        (Math.abs(this.map.heliPos.x - nearX!) <= maxRange &&
+          Math.abs(this.map.heliPos.y - nearY!) <= maxRange)
+      ) {
+        for (let i = 0; i < this.heliOccluderMeshes.length; i++) {
+          this.raycastOccluderMeshes.push(this.heliOccluderMeshes[i]);
+        }
       }
     } else if (activeDeck === 'DECK_2' && this.boatRoot.visible) {
-      for (let i = 0; i < this.boatOccluderMeshes.length; i++) {
-        this.raycastOccluderMeshes.push(this.boatOccluderMeshes[i]);
+      if (
+        !hasFilter ||
+        (Math.abs(this.map.lifeboatPos.x - nearX!) <= maxRange &&
+          Math.abs(this.map.lifeboatPos.y - nearY!) <= maxRange)
+      ) {
+        for (let i = 0; i < this.boatOccluderMeshes.length; i++) {
+          this.raycastOccluderMeshes.push(this.boatOccluderMeshes[i]);
+        }
       }
     } else if (activeDeck === 'DECK_1') {
-      if (this.subRoot.visible) {
+      if (
+        this.subRoot.visible &&
+        (!hasFilter ||
+          (Math.abs(this.map.submarinePos.x - nearX!) <= maxRange &&
+            Math.abs(this.map.submarinePos.y - nearY!) <= maxRange))
+      ) {
         for (let i = 0; i < this.subDockOccluderMeshes.length; i++) {
           this.raycastOccluderMeshes.push(this.subDockOccluderMeshes[i]);
         }
       }
-      if (this.subLeverRoot.visible) {
+      if (
+        this.subLeverRoot.visible &&
+        (!hasFilter ||
+          (Math.abs(this.map.submarinePos.leverX - nearX!) <= maxRange &&
+            Math.abs(this.map.submarinePos.leverY - nearY!) <= maxRange))
+      ) {
         for (let i = 0; i < this.subLeverOccluderMeshes.length; i++) {
           this.raycastOccluderMeshes.push(this.subLeverOccluderMeshes[i]);
         }
@@ -2504,7 +2579,7 @@ export class ShipEscapes3D {
         this.heliTailRotor.rotation.y = rotorAng * 1.4;
         if (spool > 0.22) {
           this.heliRotorBlurDisc.visible = true;
-          this.heliRotorBlurMat.opacity = Math.min(0.28, (spool - 0.22) * 0.38);
+          this.heliRotorBlurBundle.uOpacity.value = Math.min(0.28, (spool - 0.22) * 0.38);
         } else {
           this.heliRotorBlurDisc.visible = false;
         }
@@ -2695,10 +2770,10 @@ export class ShipEscapes3D {
           Math.sin(timeSec * 0.28) * 0.04,
           (timeSec * (activating ? 0.14 : 0.04)) % 1
         );
-        this.subWaterMat.opacity = ready ? 0.86 : 0.76;
+        this.subWaterBundle.uOpacity.value = ready ? 0.86 : 0.76;
         this.subWaterMesh.position.z = -5.0 + Math.sin(timeSec * (activating ? 5 : 1.8)) * 0.6;
         const wakePulse = ready ? 0.85 : activating ? 0.65 : 0.42;
-        this.subWakeRingMat.opacity = wakePulse + Math.sin(timeSec * 3.2) * 0.08;
+        this.subWakeRingBundle.uOpacity.value = wakePulse + Math.sin(timeSec * 3.2) * 0.08;
         const wakeScale = 1 + Math.sin(timeSec * 2.4) * 0.03;
         this.subWakeRing.scale.set(wakeScale, wakeScale, 1);
 

@@ -2,7 +2,13 @@ import * as THREE from 'three/webgpu';
 import { MonstrumGameEngine } from './engine';
 import { isTileWalkable } from './mapGen';
 import { Item3DLibrary } from './threeItems';
-import { createShadedCharacterMaterial, ShadedCharacterMaterialBundle } from './threeTsl';
+import {
+  createShadedCharacterMaterial,
+  createShipWorldMaterial,
+  ShadedCharacterMaterialBundle,
+  ShipLightingUniforms,
+  ShipWorldMaterialBundle,
+} from './threeTsl';
 import {
   Container,
   ContainerType,
@@ -87,7 +93,9 @@ interface HidingSpotRig {
   doorPivot?: THREE.Group;
   lockerDoorLeaf?: THREE.Mesh;
   statusLightMesh?: THREE.Mesh;
-  occupiedColorMat?: ShadedCharacterMaterialBundle;
+  matTargets: THREE.Mesh[];
+  defaultMat: THREE.Material;
+  lastMatState: 0 | 1 | 2;
   hitMesh: THREE.Mesh;
   occluderMeshes: THREE.Mesh[];
 }
@@ -106,7 +114,7 @@ interface FuseSocketRig {
   root: THREE.Group;
   cartridgeMesh: THREE.Mesh;
   ledMesh: THREE.Mesh;
-  ledMat: ShadedCharacterMaterialBundle;
+  lastLedState: 0 | 1 | 2;
   hitMesh: THREE.Mesh;
 }
 
@@ -117,7 +125,7 @@ interface LightSwitchRig {
   paddleGroup: THREE.Group;
   lockCover: THREE.Mesh;
   ledMesh: THREE.Mesh;
-  ledMat: ShadedCharacterMaterialBundle;
+  lastLedState: 0 | 1 | 2;
   hitMesh: THREE.Mesh;
 }
 
@@ -126,7 +134,7 @@ interface SteamPipeRig {
   deck: ShipDeck;
   root: THREE.Group;
   gaugeDial: THREE.Mesh;
-  gaugeMat: ShadedCharacterMaterialBundle;
+  lastGaugeState: 0 | 1 | 2;
   plumeGroup: THREE.Group;
   plumeOuter: THREE.Mesh;
   plumeCore: THREE.Mesh;
@@ -134,9 +142,13 @@ interface SteamPipeRig {
 
 interface DynamicItemVisual {
   deck: ShipDeck;
+  wx: number;
+  wy: number;
   group: THREE.Group;
   halo?: THREE.Mesh;
-  haloMat?: THREE.MeshBasicMaterial;
+  haloColorHex?: number;
+  isMasterFuse?: boolean;
+  lastHaloTier?: 0 | 1 | 2;
   ember?: THREE.Mesh;
   hitMesh?: THREE.Mesh;
 }
@@ -153,12 +165,15 @@ interface StaticPropVisual {
 export class ShipObjects3D {
   private map: ShipMap;
   private worldScene: THREE.Scene;
+  private shipUniforms: ShipLightingUniforms;
   private itemLib: Item3DLibrary;
   private disposed = false;
 
   private sharedGeoms: THREE.BufferGeometry[] = [];
   private sharedMaterials: ShadedCharacterMaterialBundle[] = [];
   private basicMaterials: THREE.Material[] = [];
+  private customPropMats = new Map<number, ShadedCharacterMaterialBundle>();
+  private pickupHaloMats = new Map<number, ShipWorldMaterialBundle>();
 
   private containerRigs: ContainerRig[] = [];
   private hidingRigs: HidingSpotRig[] = [];
@@ -170,13 +185,16 @@ export class ShipObjects3D {
 
   private pickupVisuals = new Map<number, DynamicItemVisual>();
   private droppedLightVisuals = new Map<number, DynamicItemVisual>();
+  private activePickupIdsScratch = new Set<number>();
+  private activeDroppedIdsScratch = new Set<number>();
 
   // Raycast hit proxy material (transparent opacity=0 so Raycaster hits while keeping visual scene clean)
   private hitProxyMat: THREE.MeshBasicMaterial;
-  private hoverRingMat: THREE.MeshBasicMaterial;
-  private itemHoverRingMat: THREE.MeshBasicMaterial;
-  private steamOuterMat: THREE.MeshBasicMaterial;
-  private steamCoreMat: THREE.MeshBasicMaterial;
+  private hoverRingBundle: ShipWorldMaterialBundle;
+  private itemHoverRingBundle: ShipWorldMaterialBundle;
+  private steamOuterBundle: ShipWorldMaterialBundle;
+  private steamCoreBundle: ShipWorldMaterialBundle;
+  private flareEmberBundle: ShipWorldMaterialBundle;
 
   // Shared PBR-style TSL materials
   private matSteelDark: ShadedCharacterMaterialBundle;
@@ -199,22 +217,41 @@ export class ShipObjects3D {
   private matWhiteCloth: ShadedCharacterMaterialBundle;
   private matGlassPane: ShadedCharacterMaterialBundle;
 
+  // Shared state-swap materials (eliminates per-instance shader compiles)
+  private matHideDefaultLocker: ShadedCharacterMaterialBundle;
+  private matHideDefaultDesk: ShadedCharacterMaterialBundle;
+  private matHideDefaultCrate: ShadedCharacterMaterialBundle;
+  private matHideOccupied: ShadedCharacterMaterialBundle;
+  private matHideFlashing: ShadedCharacterMaterialBundle;
+  private matFuseCartridge: ShadedCharacterMaterialBundle;
+  private matFuseLedGreen: ShadedCharacterMaterialBundle;
+  private matFuseLedRedBright: ShadedCharacterMaterialBundle;
+  private matFuseLedRedDim: ShadedCharacterMaterialBundle;
+  private matSwitchLedOff: ShadedCharacterMaterialBundle;
+  private matSwitchLedOn: ShadedCharacterMaterialBundle;
+  private matSwitchLedPowered: ShadedCharacterMaterialBundle;
+  private matGaugeIdle: ShadedCharacterMaterialBundle;
+  private matGaugeWarn: ShadedCharacterMaterialBundle;
+  private matGaugeActive: ShadedCharacterMaterialBundle;
+
   private raycastHitMeshes: THREE.Object3D[] = [];
   private raycastOccluderMeshes: THREE.Object3D[] = [];
   private pickupHaloGeom: THREE.RingGeometry;
+  private flareEmberGeom: THREE.CircleGeometry;
   private pickupHitGeom: THREE.BoxGeometry;
   private hidingHitGeom: THREE.BoxGeometry;
   private paperMapHitGeom: THREE.BoxGeometry;
   private fuseHitGeom: THREE.BoxGeometry;
   private switchHitGeom: THREE.BoxGeometry;
 
-  constructor(map: ShipMap, worldScene: THREE.Scene) {
+  constructor(map: ShipMap, worldScene: THREE.Scene, shipUniforms: ShipLightingUniforms) {
     this.map = map;
     this.worldScene = worldScene;
-    this.itemLib = new Item3DLibrary();
+    this.shipUniforms = shipUniforms;
+    this.itemLib = new Item3DLibrary(shipUniforms);
 
     const regMat = (opts: Parameters<typeof createShadedCharacterMaterial>[0]) => {
-      const b = createShadedCharacterMaterial(opts);
+      const b = createShadedCharacterMaterial({ ...opts, shipUniforms: this.shipUniforms });
       this.sharedMaterials.push(b);
       return b;
     };
@@ -258,6 +295,97 @@ export class ShipObjects3D {
       depthWrite: false,
     });
 
+    this.matHideDefaultLocker = regMat({ color: 0x2b394e, roughness: 0.48, metalness: 0.55 });
+    this.matHideDefaultDesk = regMat({ color: 0x334155, roughness: 0.48, metalness: 0.55 });
+    this.matHideDefaultCrate = regMat({ color: 0x5c422c, roughness: 0.65, metalness: 0.15 });
+    this.matHideOccupied = regMat({
+      color: 0x1e3a5f,
+      roughness: 0.48,
+      metalness: 0.45,
+      emissiveColor: 0x38bdf8,
+      emissiveStrength: 0.35,
+    });
+    this.matHideFlashing = regMat({
+      color: 0x9a3412,
+      roughness: 0.48,
+      metalness: 0.45,
+      emissiveColor: 0xf97316,
+      emissiveStrength: 0.65,
+    });
+
+    this.matFuseCartridge = regMat({
+      color: 0xfbbf24,
+      roughness: 0.25,
+      metalness: 0.55,
+      emissiveColor: 0x34d399,
+      emissiveStrength: 0.75,
+    });
+    this.matFuseLedGreen = regMat({
+      color: 0x34d399,
+      roughness: 0.2,
+      metalness: 0.1,
+      emissiveColor: 0x34d399,
+      emissiveStrength: 0.85,
+    });
+    this.matFuseLedRedBright = regMat({
+      color: 0xef4444,
+      roughness: 0.2,
+      metalness: 0.1,
+      emissiveColor: 0xef4444,
+      emissiveStrength: 0.9,
+    });
+    this.matFuseLedRedDim = regMat({
+      color: 0x7f1d1d,
+      roughness: 0.2,
+      metalness: 0.1,
+      emissiveColor: 0xef4444,
+      emissiveStrength: 0.15,
+    });
+
+    this.matSwitchLedOff = regMat({
+      color: 0x334155,
+      roughness: 0.25,
+      metalness: 0.1,
+      emissiveColor: 0x000000,
+      emissiveStrength: 0,
+    });
+    this.matSwitchLedOn = regMat({
+      color: 0x34d399,
+      roughness: 0.25,
+      metalness: 0.1,
+      emissiveColor: 0x10b981,
+      emissiveStrength: 0.5,
+    });
+    this.matSwitchLedPowered = regMat({
+      color: 0xfbbf24,
+      roughness: 0.25,
+      metalness: 0.1,
+      emissiveColor: 0xf59e0b,
+      emissiveStrength: 0.6,
+    });
+
+    this.matGaugeIdle = regMat({
+      color: 0x64748b,
+      roughness: 0.3,
+      metalness: 0.4,
+      emissiveColor: 0xf59e0b,
+      emissiveStrength: 0,
+    });
+    this.matGaugeWarn = regMat({
+      color: 0xfbbf24,
+      roughness: 0.3,
+      metalness: 0.4,
+      emissiveColor: 0xf59e0b,
+      emissiveStrength: 0.65,
+    });
+    this.matGaugeActive = regMat({
+      color: 0xef4444,
+      roughness: 0.3,
+      metalness: 0.4,
+      emissiveColor: 0xf97316,
+      emissiveStrength: 0.85,
+    });
+
     this.hitProxyMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
@@ -267,46 +395,89 @@ export class ShipObjects3D {
       side: THREE.DoubleSide,
     });
     this.pickupHaloGeom = this.g(new THREE.RingGeometry(8.5, 11.2, 20));
+    this.flareEmberGeom = this.g(new THREE.CircleGeometry(7.5, 16));
     this.pickupHitGeom = this.g(makeBox(18, 18, 18));
     this.hidingHitGeom = this.g(makeBox(26, 26, 34));
     this.paperMapHitGeom = this.g(makeBox(24, 28, 30));
     this.fuseHitGeom = this.g(makeBox(18, 26, 38));
     this.switchHitGeom = this.g(makeBox(16, 18, 28));
-    this.hoverRingMat = new THREE.MeshBasicMaterial({
+    this.hoverRingBundle = createShipWorldMaterial(this.shipUniforms, {
       color: 0xfbbf24,
+      emissiveColor: 0xfbbf24,
+      emissiveStrength: 0.72,
+      unlit: true,
       transparent: true,
       opacity: 0.78,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.itemHoverRingMat = new THREE.MeshBasicMaterial({
+    this.itemHoverRingBundle = createShipWorldMaterial(this.shipUniforms, {
       color: 0x34d399,
+      emissiveColor: 0x34d399,
+      emissiveStrength: 0.8,
+      unlit: true,
       transparent: true,
       opacity: 0.92,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.steamOuterMat = new THREE.MeshBasicMaterial({
+    this.steamOuterBundle = createShipWorldMaterial(this.shipUniforms, {
       color: 0xe2e8f0,
+      emissiveColor: 0xcbd5e1,
+      emissiveStrength: 0.28,
+      unlit: true,
       transparent: true,
       opacity: 0.24,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.steamCoreMat = new THREE.MeshBasicMaterial({
+    this.steamCoreBundle = createShipWorldMaterial(this.shipUniforms, {
       color: 0xffffff,
+      emissiveColor: 0xffffff,
+      emissiveStrength: 0.45,
+      unlit: true,
       transparent: true,
       opacity: 0.48,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
+    this.flareEmberBundle = createShipWorldMaterial(this.shipUniforms, {
+      color: 0xfb7185,
+      emissiveColor: 0xfb7185,
+      emissiveStrength: 0.95,
+      unlit: true,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
     this.basicMaterials.push(
       this.hitProxyMat,
-      this.hoverRingMat,
-      this.itemHoverRingMat,
-      this.steamOuterMat,
-      this.steamCoreMat
+      this.hoverRingBundle.material,
+      this.itemHoverRingBundle.material,
+      this.steamOuterBundle.material,
+      this.steamCoreBundle.material,
+      this.flareEmberBundle.material
     );
+
+    const haloHexes = [0xf97316, 0xfbbf24, 0x38bdf8, 0x2dd4bf, 0xa3e635];
+    const haloOpacities: [number, number, number] = [0.44, 0.68, 0.92];
+    for (const hex of haloHexes) {
+      for (let tier = 0; tier < 3; tier++) {
+        const b = createShipWorldMaterial(this.shipUniforms, {
+          color: hex,
+          emissiveColor: hex,
+          emissiveStrength: 0.4,
+          unlit: true,
+          transparent: true,
+          opacity: haloOpacities[tier],
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        this.pickupHaloMats.set(hex * 10 + tier, b);
+        this.basicMaterials.push(b.material);
+      }
+    }
 
     this.buildContainers();
     this.buildHidingSpots();
@@ -514,12 +685,12 @@ export class ShipObjects3D {
       itemHitMesh.visible = false;
       itemMount.add(itemHitMesh);
 
-      const hoverRing = new THREE.Mesh(hoverRingGeom, this.hoverRingMat);
+      const hoverRing = new THREE.Mesh(hoverRingGeom, this.hoverRingBundle.material);
       hoverRing.position.set(2, 0, 1.4);
       hoverRing.visible = false;
       root.add(hoverRing);
 
-      const itemHoverRing = new THREE.Mesh(itemRingGeom, this.itemHoverRingMat);
+      const itemHoverRing = new THREE.Mesh(itemRingGeom, this.itemHoverRingBundle.material);
       itemHoverRing.position.set(0, 0, 1.8);
       itemHoverRing.visible = false;
       itemMount.add(itemHoverRing);
@@ -571,16 +742,17 @@ export class ShipObjects3D {
       root.position.set(s.x, -s.y, 0);
       root.rotation.z = -s.angle;
 
-      const occMat = createShadedCharacterMaterial({
-        color: 0x334155,
-        roughness: 0.48,
-        metalness: 0.55,
-      });
-      this.sharedMaterials.push(occMat);
+      const defaultMat =
+        s.type === 'CARGO_CRATE'
+          ? this.matHideDefaultCrate.material
+          : s.type === 'UNDER_DESK'
+            ? this.matHideDefaultDesk.material
+            : this.matHideDefaultLocker.material;
 
       let doorPivot: THREE.Group | undefined;
       let lockerDoorLeaf: THREE.Mesh | undefined;
       let statusLightMesh: THREE.Mesh | undefined;
+      const matTargets: THREE.Mesh[] = [];
 
       if (s.type === 'LOCKER') {
         const body = new THREE.Mesh(this.g(makeBox(20, 24, 41)), this.matNavy.material);
@@ -593,9 +765,10 @@ export class ShipObjects3D {
 
         doorPivot = new THREE.Group();
         doorPivot.position.set(7.6, -10.5, 1.8);
-        const doorLeaf = new THREE.Mesh(this.g(makeBox(2.2, 21.0, 38)), occMat.material);
+        const doorLeaf = new THREE.Mesh(this.g(makeBox(2.2, 21.0, 38)), defaultMat);
         doorLeaf.position.set(0, 10.5, 0);
         lockerDoorLeaf = doorLeaf;
+        matTargets.push(doorLeaf);
         const vent1 = new THREE.Mesh(this.g(makeBox(2.6, 13.0, 1.6)), this.matSteelDark.material);
         vent1.position.set(0.3, 10.5, 30);
         const vent2 = new THREE.Mesh(this.g(makeBox(2.6, 13.0, 1.6)), this.matSteelDark.material);
@@ -605,9 +778,9 @@ export class ShipObjects3D {
         doorPivot.add(doorLeaf, vent1, vent2, latch);
         root.add(doorPivot);
       } else if (s.type === 'UNDER_DESK') {
-        const legL = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), occMat.material);
+        const legL = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), defaultMat);
         legL.position.set(0, -12, 0);
-        const legR = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), occMat.material);
+        const legR = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), defaultMat);
         legR.position.set(0, 12, 0);
         const back = new THREE.Mesh(this.g(makeBox(2.4, 28, 22)), this.matSteelDark.material);
         back.position.set(-8.5, 0, 0);
@@ -615,9 +788,10 @@ export class ShipObjects3D {
         top.position.set(0, 0, 23);
         const blotter = new THREE.Mesh(this.g(makeBox(12, 18, 0.8)), this.matNavy.material);
         blotter.position.set(0.5, 0, 25.8);
-        const statusTrim = new THREE.Mesh(this.g(makeBox(2, 18, 1.8)), occMat.material);
+        const statusTrim = new THREE.Mesh(this.g(makeBox(2, 18, 1.8)), defaultMat);
         statusTrim.position.set(9.8, 0, 22.8);
         statusLightMesh = statusTrim;
+        matTargets.push(legL, legR, statusTrim);
         root.add(legL, legR, back, top, blotter, statusTrim);
       } else {
         // CARGO_CRATE hiding spot
@@ -625,9 +799,10 @@ export class ShipObjects3D {
         const trimT = new THREE.Mesh(this.g(makeBox(26.5, 26.5, 2.5)), this.matWoodDark.material);
         trimT.position.set(0, 0, 27.5);
         const trimB = new THREE.Mesh(this.g(makeBox(26.5, 26.5, 2.5)), this.matWoodDark.material);
-        const hatch = new THREE.Mesh(this.g(makeBox(2.2, 16, 22)), occMat.material);
+        const hatch = new THREE.Mesh(this.g(makeBox(2.2, 16, 22)), defaultMat);
         hatch.position.set(12.2, 0, 3);
         statusLightMesh = hatch;
+        matTargets.push(hatch);
         root.add(shell, trimT, trimB, hatch);
       }
 
@@ -659,7 +834,9 @@ export class ShipObjects3D {
         doorPivot,
         lockerDoorLeaf,
         statusLightMesh,
-        occupiedColorMat: occMat,
+        matTargets,
+        defaultMat,
+        lastMatState: 0,
         hitMesh,
         occluderMeshes,
       });
@@ -724,30 +901,17 @@ export class ShipObjects3D {
       const glass = new THREE.Mesh(this.g(makeBox(1.2, 16, 17)), this.matGlassPane.material);
       glass.position.set(5.6, 0, 17.5);
 
-      const cartridgeMat = createShadedCharacterMaterial({
-        color: 0xfbbf24,
-        roughness: 0.25,
-        metalness: 0.55,
-        emissiveColor: 0x34d399,
-        emissiveStrength: 0.75,
-      });
-      this.sharedMaterials.push(cartridgeMat);
       const cartridgeMesh = new THREE.Mesh(
         this.g(makeCyl(2.4, 2.4, 11, 10)),
-        cartridgeMat.material
+        this.matFuseCartridge.material
       );
       cartridgeMesh.position.set(4.2, 0, 20.5);
       cartridgeMesh.visible = fs.hasFuse;
 
-      const ledMat = createShadedCharacterMaterial({
-        color: 0xef4444,
-        roughness: 0.2,
-        metalness: 0.1,
-        emissiveColor: 0xef4444,
-        emissiveStrength: 0.85,
-      });
-      this.sharedMaterials.push(ledMat);
-      const ledMesh = new THREE.Mesh(this.g(makeBox(2.4, 3.6, 2.4)), ledMat.material);
+      const ledMesh = new THREE.Mesh(
+        this.g(makeBox(2.4, 3.6, 2.4)),
+        fs.hasFuse ? this.matFuseLedGreen.material : this.matFuseLedRedBright.material
+      );
       ledMesh.position.set(4.8, 0, 35.5);
 
       const hitMesh = new THREE.Mesh(this.fuseHitGeom, this.hitProxyMat);
@@ -770,7 +934,7 @@ export class ShipObjects3D {
         root,
         cartridgeMesh,
         ledMesh,
-        ledMat,
+        lastLedState: fs.hasFuse ? 2 : 1,
         hitMesh,
       });
     }
@@ -799,15 +963,7 @@ export class ShipObjects3D {
       lockCover.position.set(3.8, 0, 20.5);
       lockCover.visible = false;
 
-      const ledMat = createShadedCharacterMaterial({
-        color: 0x334155,
-        roughness: 0.25,
-        metalness: 0.1,
-        emissiveColor: 0x000000,
-        emissiveStrength: 0,
-      });
-      this.sharedMaterials.push(ledMat);
-      const ledMesh = new THREE.Mesh(this.g(makeBox(2.2, 3.0, 2.0)), ledMat.material);
+      const ledMesh = new THREE.Mesh(this.g(makeBox(2.2, 3.0, 2.0)), this.matSwitchLedOff.material);
       ledMesh.position.set(2.8, 0, 32.8);
 
       const hitMesh = new THREE.Mesh(this.switchHitGeom, this.hitProxyMat);
@@ -830,7 +986,7 @@ export class ShipObjects3D {
         paddleGroup,
         lockCover,
         ledMesh,
-        ledMat,
+        lastLedState: 0,
         hitMesh,
       });
     }
@@ -859,15 +1015,10 @@ export class ShipObjects3D {
       collar.rotation.z = Math.PI * 0.5;
       collar.position.set(9.8, 0, 22);
 
-      const gaugeMat = createShadedCharacterMaterial({
-        color: 0x64748b,
-        roughness: 0.3,
-        metalness: 0.4,
-        emissiveColor: 0xf59e0b,
-        emissiveStrength: 0,
-      });
-      this.sharedMaterials.push(gaugeMat);
-      const gaugeDial = new THREE.Mesh(this.g(makeCyl(3.4, 3.4, 2.2, 12)), gaugeMat.material);
+      const gaugeDial = new THREE.Mesh(
+        this.g(makeCyl(3.4, 3.4, 2.2, 12)),
+        this.matGaugeIdle.material
+      );
       gaugeDial.position.set(4.5, 0, 27);
 
       const plumeGroup = new THREE.Group();
@@ -876,12 +1027,12 @@ export class ShipObjects3D {
       const outerConeGeom = this.g(new THREE.ConeGeometry(13.5, 1, 14, 1, true));
       outerConeGeom.translate(0, -0.5, 0);
       outerConeGeom.rotateZ(Math.PI * 0.5);
-      const plumeOuter = new THREE.Mesh(outerConeGeom, this.steamOuterMat);
+      const plumeOuter = new THREE.Mesh(outerConeGeom, this.steamOuterBundle.material);
 
       const coreConeGeom = this.g(new THREE.ConeGeometry(7.2, 1, 12, 1, true));
       coreConeGeom.translate(0, -0.5, 0);
       coreConeGeom.rotateZ(Math.PI * 0.5);
-      const plumeCore = new THREE.Mesh(coreConeGeom, this.steamCoreMat);
+      const plumeCore = new THREE.Mesh(coreConeGeom, this.steamCoreBundle.material);
       plumeGroup.add(plumeOuter, plumeCore);
       plumeGroup.visible = false;
 
@@ -896,7 +1047,7 @@ export class ShipObjects3D {
         deck: pipe.deck,
         root,
         gaugeDial,
-        gaugeMat,
+        lastGaugeState: 0,
         plumeGroup,
         plumeOuter,
         plumeCore,
@@ -953,12 +1104,18 @@ export class ShipObjects3D {
     if (k === 'SHIPPING_CONTAINER') {
       let bodyMat = this.matSteelMid.material;
       if (prop.color) {
-        const customMat = createShadedCharacterMaterial({
-          color: new THREE.Color(prop.color).getHex(),
-          roughness: 0.62,
-          metalness: 0.38,
-        });
-        this.sharedMaterials.push(customMat);
+        const hex = new THREE.Color(prop.color).getHex();
+        let customMat = this.customPropMats.get(hex);
+        if (!customMat) {
+          customMat = createShadedCharacterMaterial({
+            color: hex,
+            roughness: 0.62,
+            metalness: 0.38,
+            shipUniforms: this.shipUniforms,
+          });
+          this.customPropMats.set(hex, customMat);
+          this.sharedMaterials.push(customMat);
+        }
         bodyMat = customMat.material;
       }
       const hull = new THREE.Mesh(this.g(makeBox(w, d, 34)), bodyMat);
@@ -1113,11 +1270,23 @@ export class ShipObjects3D {
     }
   }
 
-  public getRaycastTargets(activeDeck: ShipDeck): THREE.Object3D[] {
+  public getRaycastTargets(
+    activeDeck: ShipDeck,
+    nearX?: number,
+    nearY?: number,
+    maxRange = 320
+  ): THREE.Object3D[] {
     this.raycastHitMeshes.length = 0;
+    const hasFilter = nearX !== undefined && nearY !== undefined;
     for (let i = 0; i < this.containerRigs.length; i++) {
       const rig = this.containerRigs[i];
       if (rig.deck !== activeDeck || !rig.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(rig.container.x - nearX!) > maxRange || Math.abs(rig.container.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       if (rig.itemHitMesh.visible) {
         this.raycastHitMeshes.push(rig.itemHitMesh);
       }
@@ -1126,35 +1295,77 @@ export class ShipObjects3D {
     for (let i = 0; i < this.hidingRigs.length; i++) {
       const hr = this.hidingRigs[i];
       if (hr.deck !== activeDeck || !hr.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(hr.spot.x - nearX!) > maxRange || Math.abs(hr.spot.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       this.raycastHitMeshes.push(hr.hitMesh);
     }
     for (let i = 0; i < this.paperMapRigs.length; i++) {
       const pm = this.paperMapRigs[i];
       if (pm.deck !== activeDeck || !pm.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(pm.stand.x - nearX!) > maxRange || Math.abs(pm.stand.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       this.raycastHitMeshes.push(pm.hitMesh);
     }
     for (let i = 0; i < this.fuseRigs.length; i++) {
       const fr = this.fuseRigs[i];
       if (fr.deck !== activeDeck || !fr.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(fr.socket.x - nearX!) > maxRange || Math.abs(fr.socket.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       this.raycastHitMeshes.push(fr.hitMesh);
     }
     for (let i = 0; i < this.switchRigs.length; i++) {
       const sr = this.switchRigs[i];
       if (sr.deck !== activeDeck || !sr.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(sr.sw.x - nearX!) > maxRange || Math.abs(sr.sw.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       this.raycastHitMeshes.push(sr.hitMesh);
     }
     for (const vis of this.pickupVisuals.values()) {
       if (vis.deck !== activeDeck || !vis.group.visible || !vis.hitMesh) continue;
+      if (
+        hasFilter &&
+        (Math.abs(vis.wx - nearX!) > maxRange || Math.abs(vis.wy - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       this.raycastHitMeshes.push(vis.hitMesh);
     }
     return this.raycastHitMeshes;
   }
 
-  public getRaycastOccluders(activeDeck: ShipDeck): THREE.Object3D[] {
+  public getRaycastOccluders(
+    activeDeck: ShipDeck,
+    nearX?: number,
+    nearY?: number,
+    maxRange = 360
+  ): THREE.Object3D[] {
     this.raycastOccluderMeshes.length = 0;
+    const hasFilter = nearX !== undefined && nearY !== undefined;
     for (let i = 0; i < this.containerRigs.length; i++) {
       const rig = this.containerRigs[i];
       if (rig.deck !== activeDeck || !rig.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(rig.container.x - nearX!) > maxRange || Math.abs(rig.container.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       for (let m = 0; m < rig.occluderMeshes.length; m++) {
         this.raycastOccluderMeshes.push(rig.occluderMeshes[m]);
       }
@@ -1162,6 +1373,12 @@ export class ShipObjects3D {
     for (let i = 0; i < this.hidingRigs.length; i++) {
       const hr = this.hidingRigs[i];
       if (hr.deck !== activeDeck || !hr.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(hr.spot.x - nearX!) > maxRange || Math.abs(hr.spot.y - nearY!) > maxRange)
+      ) {
+        continue;
+      }
       for (let m = 0; m < hr.occluderMeshes.length; m++) {
         this.raycastOccluderMeshes.push(hr.occluderMeshes[m]);
       }
@@ -1169,6 +1386,13 @@ export class ShipObjects3D {
     for (let i = 0; i < this.staticPropVisuals.length; i++) {
       const pv = this.staticPropVisuals[i];
       if (pv.deck !== activeDeck || !pv.root.visible) continue;
+      if (
+        hasFilter &&
+        (Math.abs(pv.cx - nearX!) > maxRange + pv.halfSpan ||
+          Math.abs(pv.cy - nearY!) > maxRange + pv.halfSpan)
+      ) {
+        continue;
+      }
       for (let m = 0; m < pv.occluderMeshes.length; m++) {
         this.raycastOccluderMeshes.push(pv.occluderMeshes[m]);
       }
@@ -1304,6 +1528,7 @@ export class ShipObjects3D {
 
       const isHovered =
         hoveredTarget !== null &&
+        hoveredTarget.fromCursorRaycast !== false &&
         (hoveredTarget.kind === 'CONTAINER' || hoveredTarget.kind === 'CONTAINER_ITEM') &&
         hoveredTarget.targetId === c.id &&
         hoveredTarget.hasLos;
@@ -1313,12 +1538,16 @@ export class ShipObjects3D {
       rig.hoverRing.visible = isBoxHover;
       rig.itemHoverRing.visible = isItemHover;
       if (isBoxHover) {
-        this.hoverRingMat.color.setHex(hoveredTarget.inReach ? 0xfbbf24 : 0x64748b);
-        this.hoverRingMat.opacity = hoveredTarget.inReach ? 0.78 : 0.42;
+        const ringHex = hoveredTarget.inReach ? 0xfbbf24 : 0x64748b;
+        this.hoverRingBundle.uTint.value.setHex(ringHex);
+        this.hoverRingBundle.uEmissive.value.setHex(ringHex);
+        this.hoverRingBundle.uOpacity.value = hoveredTarget.inReach ? 0.78 : 0.42;
       }
       if (isItemHover) {
-        this.itemHoverRingMat.color.setHex(hoveredTarget.inReach ? 0x34d399 : 0x64748b);
-        this.itemHoverRingMat.opacity = hoveredTarget.inReach ? 0.92 : 0.45;
+        const itemHex = hoveredTarget.inReach ? 0x34d399 : 0x64748b;
+        this.itemHoverRingBundle.uTint.value.setHex(itemHex);
+        this.itemHoverRingBundle.uEmissive.value.setHex(itemHex);
+        this.itemHoverRingBundle.uOpacity.value = hoveredTarget.inReach ? 0.92 : 0.45;
       }
     }
 
@@ -1346,21 +1575,18 @@ export class ShipObjects3D {
       if (hr.doorPivot) {
         hr.doorPivot.rotation.z = isFlashing ? -1.45 : isOccupied ? -0.18 : 0;
       }
-      if (hr.occupiedColorMat) {
-        if (isFlashing) {
-          hr.occupiedColorMat.uTint.value.setHex(0x9a3412);
-          hr.occupiedColorMat.uEmissive.value.setHex(0xf97316);
-          hr.occupiedColorMat.uEmissiveStrength.value = 0.65;
-        } else if (isOccupied) {
-          hr.occupiedColorMat.uTint.value.setHex(0x1e3a5f);
-          hr.occupiedColorMat.uEmissive.value.setHex(0x38bdf8);
-          hr.occupiedColorMat.uEmissiveStrength.value = 0.35;
-        } else {
-          hr.occupiedColorMat.uTint.value.setHex(
-            s.type === 'CARGO_CRATE' ? 0x5c422c : s.type === 'UNDER_DESK' ? 0x334155 : 0x2b394e
-          );
-          hr.occupiedColorMat.uEmissiveStrength.value = 0;
+      const nextHideState: 0 | 1 | 2 = isFlashing ? 2 : isOccupied ? 1 : 0;
+      if (nextHideState !== hr.lastMatState) {
+        const nextMat =
+          nextHideState === 2
+            ? this.matHideFlashing.material
+            : nextHideState === 1
+              ? this.matHideOccupied.material
+              : hr.defaultMat;
+        for (let m = 0; m < hr.matTargets.length; m++) {
+          hr.matTargets[m].material = nextMat;
         }
+        hr.lastMatState = nextHideState;
       }
     }
 
@@ -1376,6 +1602,8 @@ export class ShipObjects3D {
     }
 
     // 4. Fuse Control Panels
+    this.matFuseLedGreen.uEmissiveStrength.value = 0.7 + 0.25 * Math.sin(timeSec * 8);
+    const fuseBlinkBright = Math.sin(timeSec * 4.5) > 0;
     for (let i = 0; i < this.fuseRigs.length; i++) {
       const fr = this.fuseRigs[i];
       if (fr.deck !== renderDeck || Math.abs(fr.socket.x - camX) > padX || Math.abs(fr.socket.y - camY) > padY) {
@@ -1385,15 +1613,15 @@ export class ShipObjects3D {
       fr.root.visible = true;
       const hasFuse = fr.socket.hasFuse;
       fr.cartridgeMesh.visible = hasFuse;
-      if (hasFuse) {
-        fr.ledMat.uTint.value.setHex(0x34d399);
-        fr.ledMat.uEmissive.value.setHex(0x34d399);
-        fr.ledMat.uEmissiveStrength.value = 0.7 + 0.25 * Math.sin(timeSec * 8);
-      } else {
-        const blink = Math.sin(timeSec * 4.5) > 0;
-        fr.ledMat.uTint.value.setHex(blink ? 0xef4444 : 0x7f1d1d);
-        fr.ledMat.uEmissive.value.setHex(0xef4444);
-        fr.ledMat.uEmissiveStrength.value = blink ? 0.9 : 0.15;
+      const nextLedState: 0 | 1 | 2 = hasFuse ? 2 : fuseBlinkBright ? 1 : 0;
+      if (nextLedState !== fr.lastLedState) {
+        fr.ledMesh.material =
+          nextLedState === 2
+            ? this.matFuseLedGreen.material
+            : nextLedState === 1
+              ? this.matFuseLedRedBright.material
+              : this.matFuseLedRedDim.material;
+        fr.lastLedState = nextLedState;
       }
     }
 
@@ -1409,22 +1637,21 @@ export class ShipObjects3D {
       const isOn = powered || sr.sw.isOn;
       sr.paddleGroup.rotation.y = isOn ? -0.48 : 0.48;
       sr.lockCover.visible = powered;
-      if (powered) {
-        sr.ledMat.uTint.value.setHex(0xfbbf24);
-        sr.ledMat.uEmissive.value.setHex(0xf59e0b);
-        sr.ledMat.uEmissiveStrength.value = 0.6;
-      } else if (isOn) {
-        sr.ledMat.uTint.value.setHex(0x34d399);
-        sr.ledMat.uEmissive.value.setHex(0x10b981);
-        sr.ledMat.uEmissiveStrength.value = 0.5;
-      } else {
-        sr.ledMat.uTint.value.setHex(0x334155);
-        sr.ledMat.uEmissiveStrength.value = 0;
+      const nextSwState: 0 | 1 | 2 = powered ? 2 : isOn ? 1 : 0;
+      if (nextSwState !== sr.lastLedState) {
+        sr.ledMesh.material =
+          nextSwState === 2
+            ? this.matSwitchLedPowered.material
+            : nextSwState === 1
+              ? this.matSwitchLedOn.material
+              : this.matSwitchLedOff.material;
+        sr.lastLedState = nextSwState;
       }
     }
 
     // 6. Steam Pipes & 3D Volumetric Jets
     const ts = engine.map.tileSize;
+    this.matGaugeWarn.uEmissiveStrength.value = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(timeSec * 24));
     for (let i = 0; i < this.steamRigs.length; i++) {
       const spRig = this.steamRigs[i];
       const pipe = spRig.pipe;
@@ -1435,21 +1662,17 @@ export class ShipObjects3D {
       spRig.root.visible = true;
       const isWarn = pipe.warningTimer > 0;
       const isActive = pipe.activeTimer > 0;
-      if (isActive) {
-        spRig.gaugeMat.uTint.value.setHex(0xef4444);
-        spRig.gaugeMat.uEmissive.value.setHex(0xf97316);
-        spRig.gaugeMat.uEmissiveStrength.value = 0.85;
-      } else if (isWarn) {
-        const pulse = 0.5 + 0.5 * Math.sin(timeSec * 24);
-        spRig.gaugeMat.uTint.value.setHex(0xfbbf24);
-        spRig.gaugeMat.uEmissive.value.setHex(0xf59e0b);
-        spRig.gaugeMat.uEmissiveStrength.value = 0.35 + 0.55 * pulse;
-        spRig.gaugeDial.position.z = 27 + Math.sin(timeSec * 42) * 0.45;
-      } else {
-        spRig.gaugeMat.uTint.value.setHex(0x64748b);
-        spRig.gaugeMat.uEmissiveStrength.value = 0;
-        spRig.gaugeDial.position.z = 27;
+      const nextGaugeState: 0 | 1 | 2 = isActive ? 2 : isWarn ? 1 : 0;
+      if (nextGaugeState !== spRig.lastGaugeState) {
+        spRig.gaugeDial.material =
+          nextGaugeState === 2
+            ? this.matGaugeActive.material
+            : nextGaugeState === 1
+              ? this.matGaugeWarn.material
+              : this.matGaugeIdle.material;
+        spRig.lastGaugeState = nextGaugeState;
       }
+      spRig.gaugeDial.position.z = isWarn && !isActive ? 27 + Math.sin(timeSec * 42) * 0.45 : 27;
 
       if (isActive) {
         const clippedTiles = engine.getSteamPipeClippedRangeTiles(pipe);
@@ -1482,7 +1705,8 @@ export class ShipObjects3D {
     }
 
     // 8. Loose World Pickups
-    const activePickupIds = new Set<number>();
+    const activePickupIds = this.activePickupIdsScratch;
+    activePickupIds.clear();
     for (const wp of engine.worldPickups) {
       if (wp.deck !== renderDeck) continue;
       if (Math.abs(wp.x - camX) > padX || Math.abs(wp.y - camY) > padY) continue;
@@ -1509,14 +1733,9 @@ export class ShipObjects3D {
                     wp.item === 'DIVE_KEY'
                   ? 0x2dd4bf
                   : 0xa3e635;
-        const haloMat = new THREE.MeshBasicMaterial({
-          color: haloColor,
-          transparent: true,
-          opacity: wp.item === 'MASTER_FUSE' ? 0.85 : 0.65,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-        });
-        const halo = new THREE.Mesh(this.pickupHaloGeom, haloMat);
+        const baseTier: 0 | 1 = wp.item === 'MASTER_FUSE' ? 1 : 0;
+        const haloMat = this.pickupHaloMats.get(haloColor * 10 + baseTier)!;
+        const halo = new THREE.Mesh(this.pickupHaloGeom, haloMat.material);
         halo.position.z = 0.8;
         const hitMesh = new THREE.Mesh(this.pickupHitGeom, this.hitProxyMat);
         hitMesh.userData = {
@@ -1529,9 +1748,21 @@ export class ShipObjects3D {
         halo.renderOrder = 15;
         hitMesh.renderOrder = 16;
         this.worldScene.add(group);
-        vis = { deck: wp.deck, group, halo, haloMat, hitMesh };
+        vis = {
+          deck: wp.deck,
+          wx: wp.x,
+          wy: wp.y,
+          group,
+          halo,
+          haloColorHex: haloColor,
+          isMasterFuse: wp.item === 'MASTER_FUSE',
+          lastHaloTier: baseTier,
+          hitMesh,
+        };
         this.pickupVisuals.set(wp.id, vis);
       }
+      vis.wx = wp.x;
+      vis.wy = wp.y;
       const pulse = 1 + Math.sin(timeSec * 5 + wp.id) * 0.14;
       vis.group.visible = true;
       vis.group.position.set(wp.x, -wp.y, 0);
@@ -1540,26 +1771,33 @@ export class ShipObjects3D {
         itemChild.position.z = 4.2 + Math.sin(timeSec * 3.4 + wp.id) * 1.8;
         itemChild.rotation.z = timeSec * 1.15 + wp.id;
       }
-      if (vis.halo) {
+      if (vis.halo && vis.haloColorHex !== undefined) {
         const isTarget =
-          hoveredTarget?.kind === 'PICKUP' && hoveredTarget.targetId === String(wp.id);
+          hoveredTarget?.fromCursorRaycast !== false &&
+          hoveredTarget?.kind === 'PICKUP' &&
+          hoveredTarget.targetId === String(wp.id);
         const s = isTarget ? pulse * 1.24 : pulse;
         vis.halo.scale.set(s, s, 1);
-        if (vis.haloMat) {
-          vis.haloMat.opacity = isTarget ? 0.98 : wp.item === 'MASTER_FUSE' ? 0.85 : 0.65;
+        const nextTier: 0 | 1 | 2 = isTarget ? 2 : vis.isMasterFuse ? 1 : 0;
+        if (nextTier !== vis.lastHaloTier) {
+          const nextBundle = this.pickupHaloMats.get(vis.haloColorHex * 10 + nextTier);
+          if (nextBundle) {
+            vis.halo.material = nextBundle.material;
+          }
+          vis.lastHaloTier = nextTier;
         }
       }
     }
     for (const [id, vis] of this.pickupVisuals) {
       if (!activePickupIds.has(id)) {
         this.worldScene.remove(vis.group);
-        vis.haloMat?.dispose();
         this.pickupVisuals.delete(id);
       }
     }
 
     // 9. Dropped Lights (Flares & Glowsticks)
-    const activeDroppedIds = new Set<number>();
+    const activeDroppedIds = this.activeDroppedIdsScratch;
+    activeDroppedIds.clear();
     for (const dl of engine.droppedLights) {
       const lTx = Math.floor(dl.x / ts);
       const lTy = Math.floor(dl.y / ts);
@@ -1576,25 +1814,19 @@ export class ShipObjects3D {
         group.add(mesh);
 
         let ember: THREE.Mesh | undefined;
-        let haloMat: THREE.MeshBasicMaterial | undefined;
         if (dl.type === 'FLARE') {
-          haloMat = new THREE.MeshBasicMaterial({
-            color: 0xfb7185,
-            transparent: true,
-            opacity: 0.72,
-            depthWrite: false,
-            side: THREE.DoubleSide,
-          });
-          ember = new THREE.Mesh(this.g(new THREE.CircleGeometry(7.5, 16)), haloMat);
+          ember = new THREE.Mesh(this.flareEmberGeom, this.flareEmberBundle.material);
           ember.position.set(Math.cos(mesh.rotation.z) * 6, Math.sin(mesh.rotation.z) * 6, 2.2);
           group.add(ember);
         }
         this.setRenderOrderRecursive(group, 7);
         if (ember) ember.renderOrder = 15;
         this.worldScene.add(group);
-        vis = { deck: dlDeck, group, ember, haloMat };
+        vis = { deck: dlDeck, wx: dl.x, wy: dl.y, group, ember };
         this.droppedLightVisuals.set(dl.id, vis);
       }
+      vis.wx = dl.x;
+      vis.wy = dl.y;
       vis.group.visible = true;
       vis.group.position.set(dl.x, -dl.y, 0);
       if (vis.ember) {
@@ -1605,7 +1837,6 @@ export class ShipObjects3D {
     for (const [id, vis] of this.droppedLightVisuals) {
       if (!activeDroppedIds.has(id)) {
         this.worldScene.remove(vis.group);
-        vis.haloMat?.dispose();
         this.droppedLightVisuals.delete(id);
       }
     }
@@ -1631,14 +1862,14 @@ export class ShipObjects3D {
     this.staticPropVisuals = [];
     for (const vis of this.pickupVisuals.values()) {
       this.worldScene.remove(vis.group);
-      vis.haloMat?.dispose();
     }
     this.pickupVisuals.clear();
     for (const vis of this.droppedLightVisuals.values()) {
       this.worldScene.remove(vis.group);
-      vis.haloMat?.dispose();
     }
     this.droppedLightVisuals.clear();
+    this.customPropMats.clear();
+    this.pickupHaloMats.clear();
 
     for (const g of this.sharedGeoms) g.dispose();
     this.sharedGeoms = [];
