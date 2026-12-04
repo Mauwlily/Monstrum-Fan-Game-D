@@ -1,5 +1,5 @@
 import React from 'react';
-import { Camera, Eye, Pause, Play, SkipForward, X } from 'lucide-react';
+import { Activity, Camera, Eye, Pause, Play, SkipForward, X } from 'lucide-react';
 import { DEBUG_SCENARIOS } from '../game/debugScenarios';
 import {
   DEFAULT_CAMERA_FOV_DEG,
@@ -63,6 +63,11 @@ interface DebugPanelProps {
   onTeleportRandom: () => void;
   onCaptureScreenshot: () => void;
   onRefreshProbes: () => void;
+  profilerRecording: boolean;
+  profilerRemainingSec: number;
+  hasProfilerReport: boolean;
+  onToggleProfiling: () => void;
+  onOpenProfilerReport: () => void;
 }
 
 const RENDER_MODES: Array<{ id: DebugOverlayConfig['renderMode']; label: string }> = [
@@ -88,6 +93,11 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
   onTeleportRandom,
   onCaptureScreenshot,
   onRefreshProbes,
+  profilerRecording,
+  profilerRemainingSec,
+  hasProfilerReport,
+  onToggleProfiling,
+  onOpenProfilerReport,
 }) => {
   return (
     <aside className="pointer-events-auto fixed top-0 right-0 bottom-0 z-30 flex w-80 flex-col border-l border-slate-800 bg-[#090d14]/96 text-slate-200">
@@ -684,6 +694,43 @@ export const DebugPanel: React.FC<DebugPanelProps> = ({
               ))}
             </div>
           )}
+        </section>
+
+        <div className="border-t border-slate-800/80" />
+
+        {/* 15s Frame & Interaction Profiler */}
+        <section className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
+              <Activity className="h-3.5 w-3.5 text-amber-400" />
+              <span>15s Frame Profiler (F8)</span>
+            </span>
+            {hasProfilerReport && !profilerRecording && (
+              <button
+                type="button"
+                onClick={onOpenProfilerReport}
+                className="text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+              >
+                Open Report
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onToggleProfiling}
+            className={`flex w-full items-center justify-center gap-2 rounded border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              profilerRecording
+                ? 'border-rose-500/80 bg-rose-950/85 text-rose-200'
+                : 'border-amber-500/60 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>
+              {profilerRecording
+                ? `Recording... ${Math.ceil(profilerRemainingSec)}s (Click to Stop)`
+                : 'Start 15s Recording [F8]'}
+            </span>
+          </button>
         </section>
 
         <div className="border-t border-slate-800/80" />

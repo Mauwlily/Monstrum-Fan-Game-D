@@ -1969,6 +1969,14 @@ export class ShipCharacters3D {
     this.bruteGleam.chestZ = this.tmpVec3.z;
   }
 
+  public getWarmupMaterials(): Array<{ material: THREE.Material; needsColor: boolean }> {
+    const out: Array<{ material: THREE.Material; needsColor: boolean }> = [];
+    for (const m of this.sharedMaterials) {
+      out.push({ material: m, needsColor: false });
+    }
+    return out;
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

@@ -8,6 +8,7 @@ import {
   ShipWorldMaterialBundle,
 } from './threeTsl';
 import { RaycastInteractTarget, ShipDeck, ShipMap } from './types';
+import { createTopDownCull2D, isSphereInViewCull2D, ViewCull2D } from './threeCull';
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement('canvas');
@@ -906,7 +907,6 @@ export class ShipEscapes3D {
   private setRenderOrderRecursive(obj: THREE.Object3D, order: number): void {
     obj.traverse((child) => {
       child.renderOrder = order;
-      child.frustumCulled = false;
     });
   }
 
@@ -1334,6 +1334,7 @@ export class ShipEscapes3D {
       this.hitProxyMat
     );
     this.heliHitMesh.position.set(2, 0, 2);
+    this.heliHitMesh.layers.set(1);
     this.heliHitMesh.userData = {
       pickKind: 'ESCAPE_HELI',
       targetId: 'HELI',
@@ -1453,6 +1454,7 @@ export class ShipEscapes3D {
         (fY + collarAnchorY) * 0.5,
         (cs.fz + 4.4) * 0.5
       );
+      chainHitMesh.layers.set(1);
       chainHitMesh.userData = {
         pickKind: 'ESCAPE_HELI',
         targetId: 'HELI',
@@ -1828,6 +1830,7 @@ export class ShipEscapes3D {
       this.hitProxyMat
     );
     this.boatHitMesh.position.set(gantryX, gantryY + inDir * 4, 0);
+    this.boatHitMesh.layers.set(1);
     this.boatHitMesh.userData = {
       pickKind: 'ESCAPE_LIFEBOAT',
       targetId: 'LIFEBOAT',
@@ -1838,6 +1841,7 @@ export class ShipEscapes3D {
       this.hitProxyMat
     );
     this.boatHullHitMesh.position.set(0, 0, 0);
+    this.boatHullHitMesh.layers.set(1);
     this.boatHullHitMesh.userData = {
       pickKind: 'ESCAPE_LIFEBOAT',
       targetId: 'LIFEBOAT',
@@ -2244,6 +2248,7 @@ export class ShipEscapes3D {
       this.hitProxyMat
     );
     this.subDockHitMesh.position.set(dockX + 32, dockY, 0);
+    this.subDockHitMesh.layers.set(1);
     this.subDockHitMesh.userData = {
       pickKind: 'ESCAPE_SUBMARINE',
       targetId: 'SUBMARINE',
@@ -2255,6 +2260,7 @@ export class ShipEscapes3D {
       this.hitProxyMat
     );
     this.subHullHitMesh.position.set(0, 0, -2);
+    this.subHullHitMesh.layers.set(1);
     this.subHullHitMesh.userData = {
       pickKind: 'ESCAPE_SUBMARINE',
       targetId: 'SUBMARINE',
@@ -2346,6 +2352,7 @@ export class ShipEscapes3D {
       this.g(makeBox(36, 36, 38)),
       this.hitProxyMat
     );
+    this.subLeverHitMesh.layers.set(1);
     this.subLeverHitMesh.userData = {
       pickKind: 'ESCAPE_SUBMARINE',
       targetId: 'SUBMARINE',
@@ -2512,17 +2519,19 @@ export class ShipEscapes3D {
     camY: number,
     halfW: number,
     halfH: number,
-    timeSec: number
+    timeSec: number,
+    viewCull?: ViewCull2D
   ): void {
     if (this.disposed) return;
 
     const esc = engine.escape;
+    const cull = viewCull ?? createTopDownCull2D(camX, camY, halfW, halfH);
 
     // --- 1. DECK 3 HELIDECK ---
     if (renderDeck === 'DECK_3') {
       const hx = this.map.heliPos.x;
       const hy = this.map.heliPos.y;
-      const visible = Math.abs(hx - camX) <= halfW + 185 && Math.abs(hy - camY) <= halfH + 185;
+      const visible = isSphereInViewCull2D(hx, hy, 220, cull);
       this.heliRoot.visible = visible;
       if (visible) {
         const hasFuel = esc.heliParts.includes('AVIATION_FUEL');
@@ -2627,7 +2636,7 @@ export class ShipEscapes3D {
     if (renderDeck === 'DECK_2') {
       const bx = this.map.lifeboatPos.x;
       const by = this.map.lifeboatPos.y;
-      const visible = Math.abs(bx - camX) <= halfW + 185 && Math.abs(by - camY) <= halfH + 185;
+      const visible = isSphereInViewCull2D(bx, by, 210, cull);
       this.boatRoot.visible = visible;
       if (visible) {
         const hasPatch = esc.lifeboatParts.includes('HULL_PATCH');
@@ -2748,7 +2757,7 @@ export class ShipEscapes3D {
       const subPos = this.map.submarinePos;
       const sx = subPos.x;
       const sy = subPos.y;
-      const visible = Math.abs(sx - camX) <= halfW + 270 && Math.abs(sy - camY) <= halfH + 270;
+      const visible = isSphereInViewCull2D(sx, sy, 290, cull);
       this.subRoot.visible = visible;
       this.subLeverRoot.visible = visible;
 
@@ -2819,6 +2828,18 @@ export class ShipEscapes3D {
       this.subRoot.visible = false;
       this.subLeverRoot.visible = false;
     }
+  }
+
+  public getWarmupMaterials(): Array<{ material: THREE.Material; needsColor: boolean }> {
+    const out: Array<{ material: THREE.Material; needsColor: boolean }> = [];
+    for (const m of this.sharedMats) {
+      out.push({ material: m.material, needsColor: false });
+    }
+    for (const m of this.basicMats) {
+      if (m === this.hitProxyMat) continue;
+      out.push({ material: m, needsColor: false });
+    }
+    return out;
   }
 
   public dispose(): void {

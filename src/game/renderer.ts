@@ -53,6 +53,7 @@ import {
   VignetteDangerMaterialBundle,
 } from './threeTsl';
 import { Grid3DOcclusionHit, traceGrid3DOcclusion } from './raycastGrid3d';
+import { createFirstPersonCull2D, createTopDownCull2D, isSphereInViewCull2D, ViewCull2D } from './threeCull';
 import { ShipStructure3D } from './threeStructure';
 import { ShipCharacters3D } from './threeCharacters';
 import { ShipObjects3D } from './threeObjects';
@@ -783,6 +784,15 @@ export class GameRenderer {
   private lastRenderReqW = 0;
   private lastRenderReqH = 0;
   private lastRenderReqDpr = 0;
+  private gpuVendor = '';
+  private gpuRenderer = '';
+  public readonly lastFrameProfile = {
+    setupMs: 0,
+    populateMs: 0,
+    worldPassMs: 0,
+    postBlitMs: 0,
+    lightCount: 0,
+  };
 
   // Shared Geometries & Unified Forward Scenes
   private unitQuadGeom = new THREE.PlaneGeometry(1, 1);
@@ -928,6 +938,24 @@ export class GameRenderer {
     this.hdrCapabilities = detectHdrCapabilities();
   }
 
+  public getProfilerDiagnostics(): {
+    backend: string;
+    gpuVendor: string;
+    gpuRenderer: string;
+    targetPixelW: number;
+    targetPixelH: number;
+    lightCount: number;
+  } {
+    return {
+      backend: this.getBackendLabel(),
+      gpuVendor: this.gpuVendor,
+      gpuRenderer: this.gpuRenderer,
+      targetPixelW: this.targetPixelW,
+      targetPixelH: this.targetPixelH,
+      lightCount: this.lastFrameProfile.lightCount,
+    };
+  }
+
   public getDisplayTelemetry(): {
     backend: string;
     hdrSupported: boolean;
@@ -974,20 +1002,33 @@ export class GameRenderer {
 
       const backend = renderer.backend as {
         isWebGPUBackend?: boolean;
-        device?: GPUDevice;
+        device?: GPUDevice & { adapterInfo?: { vendor?: string; architecture?: string; description?: string; device?: string } };
+        adapter?: { info?: { vendor?: string; architecture?: string; description?: string; device?: string } };
       };
       this.isWebGPU = Boolean(backend?.isWebGPUBackend);
-      if (!this.isWebGPU) {
+      if (this.isWebGPU) {
+        const info = backend?.adapter?.info ?? backend?.device?.adapterInfo;
+        this.gpuVendor = info?.vendor ?? '';
+        this.gpuRenderer =
+          [info?.description, info?.architecture, info?.device].filter(Boolean).join(' ') || 'WebGPU Adapter';
+      } else {
         try {
           const gl = (canvas.getContext('webgl2') ||
             canvas.getContext('webgl')) as WebGLRenderingContext | null;
           if (gl) {
             const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
+            const vendorStr = String(
+              dbgInfo
+                ? gl.getParameter(dbgInfo.UNMASKED_VENDOR_WEBGL)
+                : gl.getParameter(gl.VENDOR) ?? ''
+            );
             const rendererStr = String(
               dbgInfo
                 ? gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL)
                 : gl.getParameter(gl.RENDERER) ?? ''
             );
+            this.gpuVendor = vendorStr;
+            this.gpuRenderer = rendererStr;
             this.isSoftwareGl = /swiftshader|llvmpipe|softpipe|software/i.test(rendererStr);
           }
         } catch {
@@ -1311,6 +1352,59 @@ export class GameRenderer {
     }
   }
 
+  private prewarmPipelinesAsync(renderer: THREE.WebGPURenderer): void {
+    const compileAsync = (
+      renderer as unknown as {
+        compileAsync?: (
+          scene: THREE.Object3D,
+          camera: THREE.Camera,
+          targetScene?: THREE.Scene | null
+        ) => Promise<unknown>;
+      }
+    ).compileAsync;
+    if (typeof compileAsync !== 'function') return;
+
+    const entries: Array<{ material: THREE.Material; needsColor: boolean }> = [
+      ...(this.structure3d?.getWarmupMaterials() ?? []),
+      ...(this.objects3d?.getWarmupMaterials() ?? []),
+      ...(this.escapes3d?.getWarmupMaterials() ?? []),
+      ...(this.characters3d?.getWarmupMaterials() ?? []),
+    ];
+    for (let i = 0; i < this.deckChunkMeshes.length; i++) {
+      entries.push({ material: this.deckChunkMeshes[i].bundle.material, needsColor: false });
+    }
+    if (this.oceanBundle) entries.push({ material: this.oceanBundle.material, needsColor: false });
+    if (this.skyDomeMat) entries.push({ material: this.skyDomeMat, needsColor: false });
+    if (entries.length === 0) return;
+
+    const warmupGroup = new THREE.Group();
+    const geomPlain = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+    const geomColor = geomPlain.clone();
+    const posCount = geomColor.getAttribute('position').count;
+    const cols = new Float32Array(posCount * 3);
+    cols.fill(1);
+    geomColor.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+
+    const seen = new Set<string>();
+    for (let i = 0; i < entries.length; i++) {
+      const { material, needsColor } = entries[i];
+      const key = `${material.id}:${needsColor ? 1 : 0}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const mesh = new THREE.Mesh(needsColor ? geomColor : geomPlain, material);
+      mesh.frustumCulled = false;
+      warmupGroup.add(mesh);
+    }
+
+    const p = compileAsync.call(renderer, warmupGroup, this.worldCamera, this.worldScene);
+    void Promise.resolve(p)
+      .catch(() => undefined)
+      .finally(() => {
+        geomPlain.dispose();
+        geomColor.dispose();
+      });
+  }
+
   private findNearestWalkableInRoom(
     map: ShipMap,
     roomId: number,
@@ -1620,6 +1714,7 @@ export class GameRenderer {
     if (!this.initialized || width <= 0 || height <= 0) return false;
     this.pointerNdc.set((screenX / width) * 2 - 1, -(screenY / height) * 2 + 1);
     this.worldCamera.updateMatrixWorld();
+    this.raycaster.layers.set(0);
     this.raycaster.setFromCamera(this.pointerNdc, this.worldCamera);
     this._groundPlane.setComponents(0, 0, 1, -planeZ);
     const hit = this.raycaster.ray.intersectPlane(this._groundPlane, this._hitVec3);
@@ -1714,7 +1809,12 @@ export class GameRenderer {
     this.worldCamera.updateMatrixWorld();
     this.raycaster.setFromCamera(this.pointerNdc, this.worldCamera);
     this.raycastScratch.length = 0;
-    this.raycaster.intersectObjects(targets, false, this.raycastScratch);
+    try {
+      this.raycaster.layers.set(1);
+      this.raycaster.intersectObjects(targets, false, this.raycastScratch);
+    } finally {
+      this.raycaster.layers.set(0);
+    }
     if (this.raycastScratch.length === 0) {
       if (!applyTopDownAuraFallback()) {
         engine.setRaycastTarget(null, emptyDbg);
@@ -2355,6 +2455,7 @@ export class GameRenderer {
     if (!this.initialized || !this.renderer || !this.sprites) return;
     if (width <= 0 || height <= 0) return;
 
+    const tRenderStart = performance.now();
     this.lastScreenWidth = width;
     this.lastScreenHeight = height;
 
@@ -2542,6 +2643,17 @@ export class GameRenderer {
     const activePeekDoorId =
       pCur.peekingDoorId && pCur.hidingSpotId === null ? pCur.peekingDoorId : null;
 
+    const viewCull: ViewCull2D = isFirstPerson
+      ? createFirstPersonCull2D(
+          camWorldX,
+          camWorldY,
+          engine.player.angle,
+          this.worldCamera.fov,
+          this.worldCamera.aspect,
+          moonActive
+        )
+      : createTopDownCull2D(camWorldX, camWorldY, cullHalfW + 140, cullHalfH + 140);
+
     this.structure3d?.setDebugVisualOptions(
       debugActive && dbg.wireframeStructure,
       debugActive && dbg.hideWallCaps
@@ -2558,7 +2670,8 @@ export class GameRenderer {
       timeSec,
       activePeekDoorId,
       ceilVis,
-      isFirstPerson
+      isFirstPerson,
+      viewCull
     );
 
     // Optional CPU LoS polygon ONLY when debug overlay showPlayerLos is enabled
@@ -2573,6 +2686,10 @@ export class GameRenderer {
     } else {
       this.lastPlayerSightPolys = [];
     }
+
+    const tPopulateStart = performance.now();
+    this.lastFrameProfile.setupMs = tPopulateStart - tRenderStart;
+    this.lastFrameProfile.lightCount = Number(this.shipUniforms.uLightCount.value) || 0;
 
     // 1. Unified Forward World Pass -> sceneTarget
     this.populateWorldScene(
@@ -2591,25 +2708,25 @@ export class GameRenderer {
       cullHalfW,
       cullHalfH,
       ceilVis,
-      isFirstPerson
+      isFirstPerson,
+      viewCull
     );
 
-    if (!this.isSoftwareGl && this.prewarmedMapRef !== engine.map) {
-      this.prewarmedMapRef = engine.map;
-      const compileAsync = (
-        renderer as unknown as {
-          compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
-        }
-      ).compileAsync;
-      if (typeof compileAsync === 'function') {
-        void compileAsync.call(renderer, this.worldScene, this.worldCamera).catch(() => undefined);
-      }
-    }
+    const tWorldPassStart = performance.now();
+    this.lastFrameProfile.populateMs = tWorldPassStart - tPopulateStart;
 
     renderer.autoClear = true;
     renderer.setClearColor(0x000000, 1);
     renderer.setRenderTarget(this.sceneTarget);
     renderer.render(this.worldScene, this.worldCamera);
+
+    if (!this.isSoftwareGl && this.prewarmedMapRef !== engine.map) {
+      this.prewarmedMapRef = engine.map;
+      this.prewarmPipelinesAsync(renderer);
+    }
+
+    const tPostStart = performance.now();
+    this.lastFrameProfile.worldPassMs = tPostStart - tWorldPassStart;
 
     // 2. Opaque Vignette / Danger / Steam Fog Composite (sceneTarget -> finalTarget)
     this.updateVignetteUniforms(engine, timeSec, renderMode);
@@ -2689,7 +2806,8 @@ export class GameRenderer {
         timeSec,
         activePeekDoorId,
         ceilVis,
-        isFirstPerson
+        isFirstPerson,
+        viewCull
       );
       this.populateWorldScene(
         engine,
@@ -2707,7 +2825,8 @@ export class GameRenderer {
         cullHalfW,
         cullHalfH,
         ceilVis,
-        isFirstPerson
+        isFirstPerson,
+        viewCull
       );
     }
 
@@ -2774,6 +2893,7 @@ export class GameRenderer {
     renderer.autoClear = true;
     renderer.setRenderTarget(null);
     renderer.render(this.blitScene, this.ndcCamera);
+    this.lastFrameProfile.postBlitMs = performance.now() - tPostStart;
   }
 
   private setDeckChunksVisible(deck: ShipDeck): void {
@@ -2798,7 +2918,8 @@ export class GameRenderer {
     cullHalfW?: number,
     cullHalfH?: number,
     ceilingsVisible = false,
-    isFirstPerson = false
+    isFirstPerson = false,
+    viewCull?: ViewCull2D
   ): void {
     const sp = this.sprites!;
     const ws = this.worldSpriteBatch!;
@@ -2811,6 +2932,7 @@ export class GameRenderer {
     const ts = engine.map.tileSize;
     const halfW = (cullHalfW ?? width / (2 * zoom)) + 140;
     const halfH = (cullHalfH ?? height / (2 * zoom)) + 140;
+    const activeCull = viewCull ?? createTopDownCull2D(camX, camY, halfW, halfH);
 
     // Hull-hugging sea-foam wake (LoS-gated so LineBasicMaterial never leaks through walls or masks)
     const allowWake =
@@ -2867,7 +2989,8 @@ export class GameRenderer {
       camY,
       halfW,
       halfH,
-      timeSec
+      timeSec,
+      activeCull
     );
 
     // 3D Objects
@@ -2879,7 +3002,8 @@ export class GameRenderer {
       halfW,
       halfH,
       timeSec,
-      includePlayer ? engine.raycastTarget : null
+      includePlayer ? engine.raycastTarget : null,
+      activeCull
     );
 
     // Incoming Brute Stairwell warning aura in Top-Down
@@ -2959,7 +3083,7 @@ export class GameRenderer {
         if (flk.intensity < 0.08) continue;
         const fixtures = this.roomFixturesCache.get(sw.id) ?? [{ x: sw.x, y: sw.y, range: 360 }];
         for (const fx of fixtures) {
-          if (Math.abs(fx.x - camX) > halfW || Math.abs(fx.y - camY) > halfH) continue;
+          if (!isSphereInViewCull2D(fx.x, fx.y, 28, activeCull)) continue;
           ws.place(sp.softDisc, fx.x, fx.y, {
             z: fixtureZ,
             scaleX: fixtureSize / sp.softDisc.w,

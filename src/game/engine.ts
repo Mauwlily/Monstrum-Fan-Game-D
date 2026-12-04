@@ -60,6 +60,7 @@ export interface GameEngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onGameOver: (stats: RunStats) => void;
   onVictory: (stats: RunStats) => void;
+  onProfilerAction?: (action: string, detail?: string) => void;
 }
 
 export class MonstrumGameEngine {
@@ -123,6 +124,9 @@ export class MonstrumGameEngine {
   public fpPitchDeg = 0;
   public fpEyeZ = 39;
   public pointerLocked = false;
+  public lastAiTimeMs = 0;
+  public lastHudEmitTimeMs = 0;
+  public lastHudEmitCount = 0;
 
   public debugConfig: DebugOverlayConfig = {
     enabled: false,
@@ -486,6 +490,9 @@ export class MonstrumGameEngine {
 
   public update(dt: number, canvasWidth: number, canvasHeight: number): void {
     if (this.ended) return;
+    this.lastAiTimeMs = 0;
+    this.lastHudEmitTimeMs = 0;
+    this.lastHudEmitCount = 0;
     const clampedDt = Math.min(dt, 0.05);
     this.elapsedSeconds += clampedDt;
 
@@ -511,7 +518,9 @@ export class MonstrumGameEngine {
     this.updatePlayer(clampedDt, canvasWidth, canvasHeight);
     this.updateEscapeActivations(clampedDt);
     if (!this.debugConfig.freezeAi) {
+      const aiStart = performance.now();
       this.updateBrute(clampedDt);
+      this.lastAiTimeMs = performance.now() - aiStart;
     }
     this.updateRipplesAndParticles(clampedDt);
 
@@ -3461,6 +3470,7 @@ export class MonstrumGameEngine {
   public toggleCrouch(): void {
     if (this.ended || this.player.hidingSpotId !== null || this.player.climbingStairId !== null) return;
     this.player.crouching = !this.player.crouching;
+    this.callbacks.onProfilerAction?.('CROUCH_TOGGLE', this.player.crouching ? 'CROUCH' : 'STAND');
     this.emitHud();
   }
 
@@ -3481,6 +3491,7 @@ export class MonstrumGameEngine {
       return;
     }
     this.player.flashlightOn = !this.player.flashlightOn;
+    this.callbacks.onProfilerAction?.('FLASHLIGHT_TOGGLE', this.player.flashlightOn ? 'ON' : 'OFF');
     this.audio.playFlashlightClick();
     this.emitHud();
   }
@@ -3488,6 +3499,7 @@ export class MonstrumGameEngine {
   public toggleJournal(): void {
     if (this.ended) return;
     this.journalOpen = !this.journalOpen;
+    this.callbacks.onProfilerAction?.('JOURNAL_TOGGLE', this.journalOpen ? 'OPEN' : 'CLOSE');
     this.audio.playJournalToggle(this.journalOpen);
     this.emitHud();
   }
@@ -3495,6 +3507,7 @@ export class MonstrumGameEngine {
   public selectSlot(idx: number): void {
     if (idx < 0 || idx >= this.player.maxInventorySlots) return;
     this.player.selectedSlot = idx;
+    this.callbacks.onProfilerAction?.('SLOT_SWITCH', String(idx));
     this.emitHud();
   }
 
@@ -3505,6 +3518,7 @@ export class MonstrumGameEngine {
     const itemId = p.inventory[slot];
     if (!itemId) return;
 
+    this.callbacks.onProfilerAction?.('ITEM_DROP', itemId);
     const glowLife = p.inventoryGlowstickLife[slot];
     this.removeInventorySlot(slot);
 
@@ -3549,6 +3563,7 @@ export class MonstrumGameEngine {
     const slot = this.player.selectedSlot;
     const itemId = this.player.inventory[slot];
     if (!itemId) return;
+    this.callbacks.onProfilerAction?.('ITEM_USE', itemId);
 
     const p = this.player;
     const meta = ITEM_CATALOG[itemId];
@@ -3671,6 +3686,7 @@ export class MonstrumGameEngine {
 
   public tryInteract(cuttersOnly = false): void {
     if (this.ended || this.player.climbingStairId !== null) return;
+    this.callbacks.onProfilerAction?.('INTERACT_ATTEMPT');
     const p = this.player;
 
     if (p.openPaperMapDeck !== null && !cuttersOnly) {
@@ -3680,6 +3696,7 @@ export class MonstrumGameEngine {
 
     // 1. Exit hiding spot if currently hiding (return cleanly to saved entry position, keep flashlight OFF)
     if (p.hidingSpotId !== null && !cuttersOnly) {
+      this.callbacks.onProfilerAction?.('INTERACT_HIT', 'HIDING_EXIT');
       if (p.preHidePos && !this.collidesAt(p.preHidePos.x, p.preHidePos.y, p.radius, false)) {
         p.x = p.preHidePos.x;
         p.y = p.preHidePos.y;
@@ -3698,12 +3715,14 @@ export class MonstrumGameEngine {
     // All world interactables require an unobstructed Three.js 3D raycast target within reach & 2D LoS
     const rt = this.raycastTarget;
     if (!rt || !rt.inReach || !rt.hasLos) return;
+    this.callbacks.onProfilerAction?.('INTERACT_HIT', rt.kind);
 
     if (!cuttersOnly && (rt.kind === 'CONTAINER' || rt.kind === 'CONTAINER_ITEM')) {
       const c = this.map.containers.find((item) => item.id === rt.targetId);
       if (c) {
         if (!c.isOpen) {
           c.isOpen = true;
+          this.callbacks.onProfilerAction?.('CONTAINER_OPEN', c.type);
           if (!c.searched) {
             c.searched = true;
             this.containersSearched += 1;
@@ -3731,6 +3750,7 @@ export class MonstrumGameEngine {
           } else if (p.inventory.length < p.maxInventorySlots) {
             this.pushInventoryItem(pickedItem, null);
             c.item = null;
+            this.callbacks.onProfilerAction?.('ITEM_PICKUP', pickedItem);
             this.audio.playItemPickup();
             this.showToast(
               meta.category === 'LIFEBOAT_PART' ||
@@ -3759,6 +3779,7 @@ export class MonstrumGameEngine {
     if (rt.kind === 'PAPER_MAP' && !cuttersOnly) {
       const stand = this.map.paperMaps.find((s) => s.id === rt.targetId);
       if (!stand) return;
+      this.callbacks.onProfilerAction?.('PAPER_MAP_OPEN', stand.deck);
       p.openPaperMapDeck = stand.deck;
       p.openPaperMapStandPos = {
         x: stand.x,
@@ -3800,12 +3821,14 @@ export class MonstrumGameEngine {
         p.maxInventorySlots = 6;
         const idx = this.worldPickups.findIndex((w) => w.id === pickup.id);
         if (idx !== -1) this.worldPickups.splice(idx, 1);
+        this.callbacks.onProfilerAction?.('ITEM_PICKUP', 'BACKPACK');
         this.audio.playBackpackEquip();
         this.showToast('Equipped Crew Backpack (+2 inventory slots, 6 total)!');
       } else if (p.inventory.length < p.maxInventorySlots) {
         this.pushInventoryItem(pickup.item, null);
         const idx = this.worldPickups.findIndex((w) => w.id === pickup.id);
         if (idx !== -1) this.worldPickups.splice(idx, 1);
+        this.callbacks.onProfilerAction?.('ITEM_PICKUP', pickup.item);
         this.audio.playItemPickup();
         this.showToast(`Picked up ${meta.name}.`);
       } else {
@@ -3905,6 +3928,7 @@ export class MonstrumGameEngine {
         const silent = !slam;
         const wt = Boolean(d.isWatertight);
         d.isOpen = !d.isOpen;
+        this.callbacks.onProfilerAction?.('DOOR_TOGGLE', d.isOpen ? 'OPEN' : 'CLOSE');
         d.swingSpeed = wt ? (silent ? 0.92 : 1.75) : silent ? 1.55 : 8.5;
         if (!d.isOpen) {
           this.resolveSingleDoorPush(p, d, 0.016, false, true);
@@ -5075,6 +5099,7 @@ export class MonstrumGameEngine {
         : `Climbing Up to ${climbingStair.targetRoom}...`
       : null;
 
+    const hudStart = performance.now();
     this.callbacks.onHudUpdate({
       stamina: this.player.stamina,
       battery: this.player.battery,
@@ -5126,5 +5151,7 @@ export class MonstrumGameEngine {
         this.raycastTarget && this.raycastTarget.inReach && this.raycastTarget.hasLos
       ),
     });
+    this.lastHudEmitTimeMs += performance.now() - hudStart;
+    this.lastHudEmitCount += 1;
   }
 }

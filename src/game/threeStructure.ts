@@ -14,6 +14,25 @@ import {
   ShipLightingUniforms,
   ShipWorldMaterialBundle,
 } from './threeTsl';
+import { createTopDownCull2D, isSphereInViewCull2D, ViewCull2D } from './threeCull';
+import { mergeGeometries, MergeGeometryPart } from './threeGeometryMerge';
+
+function composePartMatrix(
+  px: number,
+  py: number,
+  pz: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+  sx = 1,
+  sy = 1,
+  sz = 1
+): THREE.Matrix4 {
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz));
+  m.compose(new THREE.Vector3(px, py, pz), q, new THREE.Vector3(sx, sy, sz));
+  return m;
+}
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement('canvas');
@@ -966,11 +985,11 @@ interface DoorRig3D {
   leafMesh: THREE.Mesh;
   leafTopMesh: THREE.Mesh;
   hitMesh: THREE.Mesh;
-  normalHandles: THREE.Group;
-  lockedAttach: THREE.Group;
-  watertightAttach: THREE.Group;
-  padlockDebris: THREE.Group;
-  brokenGroup: THREE.Group;
+  normalHandles: THREE.Mesh;
+  lockedAttach: THREE.Mesh;
+  watertightAttach: THREE.Mesh;
+  padlockDebris: THREE.Mesh;
+  brokenGroup: THREE.Mesh;
   lastKind: 'normal' | 'locked' | 'watertight';
 }
 
@@ -1007,23 +1026,10 @@ export class ShipStructure3D {
   private ceilingMat: THREE.MeshBasicNodeMaterial;
   private blackCapMat: THREE.MeshBasicNodeMaterial;
   private hitProxyMat: THREE.MeshBasicMaterial;
+  private matVertexSolid: THREE.MeshBasicNodeMaterial;
   private doorLeafMaterials: Record<'normal' | 'locked' | 'watertight', THREE.MeshBasicNodeMaterial>;
   private doorTopCapMaterials: Record<'normal' | 'locked' | 'watertight', THREE.MeshBasicNodeMaterial>;
-  private doorJambMat: THREE.MeshBasicNodeMaterial;
-  private doorLintelMat: THREE.MeshBasicNodeMaterial;
   private doorTransomMat: THREE.MeshBasicNodeMaterial;
-  private doorBraceMat: THREE.MeshBasicNodeMaterial;
-  private doorThresholdMat: THREE.MeshBasicNodeMaterial;
-  private steelLightMat: THREE.MeshBasicNodeMaterial;
-  private crimsonMat: THREE.MeshBasicNodeMaterial;
-  private brassMat: THREE.MeshBasicNodeMaterial;
-  private cyanTrimMat: THREE.MeshBasicNodeMaterial;
-  private splinterWoodMat: THREE.MeshBasicNodeMaterial;
-  private shaftDarkMat: THREE.MeshBasicNodeMaterial;
-  private shaftFloorMat: THREE.MeshBasicNodeMaterial;
-  private stairStepMat: THREE.MeshBasicNodeMaterial;
-  private stairRiserMat: THREE.MeshBasicNodeMaterial;
-  private stairRailMat: THREE.MeshBasicNodeMaterial;
   private stairIncomingTrimBundle!: ShipWorldMaterialBundle;
   private stairIncomingAccentBundle!: ShipWorldMaterialBundle;
 
@@ -1117,8 +1123,6 @@ export class ShipStructure3D {
       locked: makeWorldMat({ color: 0xef4444, roughness: 0.58, metalness: 0.25 }),
       watertight: makeWorldMat({ color: 0x38bdf8, roughness: 0.58, metalness: 0.38 }),
     };
-    this.doorJambMat = makeWorldMat({ color: 0x1e2836, roughness: 0.82, metalness: 0.24 });
-    this.doorLintelMat = makeWorldMat({ color: 0x263447, roughness: 0.84, metalness: 0.2 });
     this.doorTransomMat = makeWorldMat({
       map: this.wallTex,
       surfaceMap: this.wallSurfTex,
@@ -1127,28 +1131,12 @@ export class ShipStructure3D {
       roughness: 0.88,
       metalness: 0.12,
     });
-    this.doorBraceMat = makeWorldMat({ color: 0x7f1d1d, roughness: 0.72, metalness: 0.22 });
-    this.doorThresholdMat = makeWorldMat({ color: 0x161f2b, roughness: 0.84, metalness: 0.28 });
-    this.steelLightMat = makeWorldMat({ color: 0x94a3b8, roughness: 0.42, metalness: 0.72 });
-    this.crimsonMat = makeWorldMat({ color: 0xef4444, roughness: 0.54, metalness: 0.18 });
-    this.brassMat = makeWorldMat({ color: 0xf59e0b, roughness: 0.3, metalness: 0.85 });
-    this.cyanTrimMat = makeWorldMat({ color: 0x38bdf8, roughness: 0.45, metalness: 0.42 });
-    this.splinterWoodMat = makeWorldMat({ color: 0x475569, roughness: 0.78, metalness: 0.1 });
-    this.shaftDarkMat = makeWorldMat({
-      color: 0x0b121c,
-      side: THREE.DoubleSide,
-      roughness: 0.85,
-      metalness: 0.2,
+    this.matVertexSolid = makeWorldMat({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.62,
+      metalness: 0.36,
     });
-    this.shaftFloorMat = makeWorldMat({
-      color: 0x030508,
-      side: THREE.DoubleSide,
-      roughness: 0.92,
-      metalness: 0.05,
-    });
-    this.stairStepMat = makeWorldMat({ color: 0x3b4a5e, roughness: 0.65, metalness: 0.4 });
-    this.stairRiserMat = makeWorldMat({ color: 0x18212f, roughness: 0.75, metalness: 0.3 });
-    this.stairRailMat = makeWorldMat({ color: 0x94a3b8, roughness: 0.32, metalness: 0.75 });
 
     this.deck3HullMat = makeWorldMat({
       vertexColors: true,
@@ -1167,27 +1155,14 @@ export class ShipStructure3D {
       this.wallSidesMat,
       this.ceilingMat,
       this.blackCapMat,
+      this.matVertexSolid,
       this.doorLeafMaterials.normal,
       this.doorLeafMaterials.locked,
       this.doorLeafMaterials.watertight,
       this.doorTopCapMaterials.normal,
       this.doorTopCapMaterials.locked,
       this.doorTopCapMaterials.watertight,
-      this.doorJambMat,
-      this.doorLintelMat,
       this.doorTransomMat,
-      this.doorBraceMat,
-      this.doorThresholdMat,
-      this.steelLightMat,
-      this.crimsonMat,
-      this.brassMat,
-      this.cyanTrimMat,
-      this.splinterWoodMat,
-      this.shaftDarkMat,
-      this.shaftFloorMat,
-      this.stairStepMat,
-      this.stairRiserMat,
-      this.stairRailMat,
       this.deck3HullMat,
       this.deck3RailMat
     );
@@ -1254,10 +1229,9 @@ export class ShipStructure3D {
     const leafW = ts - 8;
     const leafBodyH = dh - 0.8;
 
-    const threshGeom = this.trackGeom(new THREE.BoxGeometry(ts, 12, 1.4));
-    const jambGeom = this.trackGeom(new THREE.BoxGeometry(jambW, jambD, jambH));
-    // Twin outer transom header rails bridge dh..wh outside ±6.2 so Top 0° door hardware stays 100% unobstructed
-    const lintelRailGeom = this.trackGeom(new THREE.BoxGeometry(ts - jambW * 1.4, 2.0, 1.4));
+    const threshGeom = new THREE.BoxGeometry(ts, 12, 1.4);
+    const jambGeom = new THREE.BoxGeometry(jambW, jambD, jambH);
+    const lintelRailGeom = new THREE.BoxGeometry(ts - jambW * 1.4, 2.0, 1.4);
     const transomGeom = this.trackGeom(new THREE.BoxGeometry(ts - jambW * 1.4, 15.2, lintelH + 0.2));
     // Remap transom ±Y UVs to match the upper bulkhead steel slice instead of squashing full wall height
     const transPosAttr = transomGeom.getAttribute('position') as THREE.BufferAttribute;
@@ -1271,14 +1245,32 @@ export class ShipStructure3D {
         const px = transPosAttr.getX(i);
         const pz = transPosAttr.getZ(i);
         const u = ny < 0 ? px / (transHalfW * 2) + 0.5 : 0.5 - px / (transHalfW * 2);
-        const tNorm = pz / (transHalfH * 2) + 0.5; // 0..1 bottom..top
+        const tNorm = pz / (transHalfH * 2) + 0.5;
         const v = 0.74 + tNorm * 0.22;
         transUvAttr.setXY(i, u, v);
       }
     }
     transUvAttr.needsUpdate = true;
-    const hingeKnuckleGeom = this.trackGeom(new THREE.CylinderGeometry(1.75, 1.75, 4.2, 8));
+
+    const hingeKnuckleGeom = new THREE.CylinderGeometry(1.75, 1.75, 4.2, 8);
     hingeKnuckleGeom.rotateX(Math.PI / 2);
+
+    // Cached merged frame geometry (threshold + jambs + lintels + 3 knuckles -> 1 mesh per door)
+    const frameParts: MergeGeometryPart[] = [
+      { geom: threshGeom, matrix: composePartMatrix(0, 0, 0.7), color: 0x161f2b },
+      { geom: jambGeom, matrix: composePartMatrix(-ts / 2 + jambW * 0.5, 0, jambH * 0.5), color: 0x1e2836 },
+      { geom: jambGeom, matrix: composePartMatrix(ts / 2 - jambW * 0.5, 0, jambH * 0.5), color: 0x1e2836 },
+      { geom: lintelRailGeom, matrix: composePartMatrix(0, -7.2, dh + 0.1), color: 0x263447 },
+      { geom: lintelRailGeom, matrix: composePartMatrix(0, 7.2, dh + 0.1), color: 0x263447 },
+    ];
+    for (const hz of [10, dh * 0.5, dh - 8]) {
+      frameParts.push({
+        geom: hingeKnuckleGeom,
+        matrix: composePartMatrix(-ts / 2 + 4.0, 0, hz),
+        color: 0x94a3b8,
+      });
+    }
+    const doorFrameGeom = this.trackGeom(mergeGeometries(frameParts, { vertexColors: true, disposeInputs: true }));
 
     const leafGeom = this.trackGeom(new THREE.BoxGeometry(leafW, 5.2, leafBodyH));
     // Remap BoxGeometry UVs so +/-Y faces are upright (+Z -> v=1 canvas top, -Z -> v=0 canvas bottom)
@@ -1298,29 +1290,121 @@ export class ShipStructure3D {
     leafUvAttr.needsUpdate = true;
 
     const leafTopGeom = this.trackGeom(new THREE.BoxGeometry(leafW, 5.8, 1.4));
-    const handlePlateGeom = this.trackGeom(new THREE.BoxGeometry(3.4, 7.6, 6.2));
-    const handleLeverGeom = this.trackGeom(new THREE.BoxGeometry(6.8, 9.4, 1.8));
+    const doorHitGeom = this.trackGeom(new THREE.BoxGeometry(leafW + 4, 15, dh + 2));
 
-    const padlockBarGeom = this.trackGeom(new THREE.BoxGeometry(20, 8.2, 4.0));
-    const padlockBodyGeom = this.trackGeom(new THREE.BoxGeometry(8.2, 10.2, 7.8));
-    const padlockKeyholeGeom = this.trackGeom(new THREE.BoxGeometry(2.4, 10.8, 2.6));
-    const padlockShackleGeom = this.trackGeom(new THREE.TorusGeometry(2.6, 0.85, 6, 12, Math.PI));
+    // Merged attachment geometries shared across all doors
+    const normalHandlesGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          {
+            geom: new THREE.BoxGeometry(3.4, 7.6, 6.2),
+            matrix: composePartMatrix(leafW - 6.0, 0, dh * 0.62),
+            color: 0x1e2836,
+          },
+          {
+            geom: new THREE.BoxGeometry(6.8, 9.4, 1.8),
+            matrix: composePartMatrix(leafW - 7.8, 0, dh * 0.62),
+            color: 0x94a3b8,
+          },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+
+    const padlockShackleGeom = new THREE.TorusGeometry(2.6, 0.85, 6, 12, Math.PI);
     padlockShackleGeom.rotateX(Math.PI / 2);
+    const lockedAttachGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          {
+            geom: new THREE.BoxGeometry(20, 8.2, 4.0),
+            matrix: composePartMatrix(leafW * 0.52, 0, dh * 0.72),
+            color: 0x7f1d1d,
+          },
+          {
+            geom: new THREE.BoxGeometry(8.2, 10.2, 7.8),
+            matrix: composePartMatrix(leafW * 0.72, 0, dh * 0.72),
+            color: 0xef4444,
+          },
+          {
+            geom: new THREE.BoxGeometry(2.4, 10.8, 2.6),
+            matrix: composePartMatrix(leafW * 0.72, 0, dh * 0.72 - 1.1),
+            color: 0xf59e0b,
+          },
+          {
+            geom: padlockShackleGeom,
+            matrix: composePartMatrix(leafW * 0.72, -3.5, dh * 0.72 + 3.8),
+            color: 0x94a3b8,
+          },
+          {
+            geom: padlockShackleGeom,
+            matrix: composePartMatrix(leafW * 0.72, 3.5, dh * 0.72 + 3.8),
+            color: 0x94a3b8,
+          },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
 
-    const wheelRimGeom = this.trackGeom(new THREE.TorusGeometry(6.6, 1.15, 6, 14));
+    const wheelRimGeom = new THREE.TorusGeometry(6.6, 1.15, 6, 14);
     wheelRimGeom.rotateX(Math.PI / 2);
-    const wheelSpokeHGeom = this.trackGeom(new THREE.BoxGeometry(12.8, 1.5, 1.5));
-    const wheelSpokeVGeom = this.trackGeom(new THREE.BoxGeometry(1.5, 1.5, 12.8));
-    const wheelHubGeom = this.trackGeom(new THREE.CylinderGeometry(2.0, 2.0, 10.8, 8));
+    const wheelSpokeHGeom = new THREE.BoxGeometry(12.8, 1.5, 1.5);
+    const wheelSpokeVGeom = new THREE.BoxGeometry(1.5, 1.5, 12.8);
+    const wheelHubGeom = new THREE.CylinderGeometry(2.0, 2.0, 10.8, 8);
     wheelHubGeom.rotateX(Math.PI / 2);
-    const gasketBarGeom = this.trackGeom(new THREE.BoxGeometry(2.6, 6.6, dh - 3.5));
-    const gasketTopBotGeom = this.trackGeom(new THREE.BoxGeometry(leafW - 2, 6.4, 2.0));
+    const gasketBarGeom = new THREE.BoxGeometry(2.6, 6.6, dh - 3.5);
+    const watertightAttachGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          { geom: gasketBarGeom, matrix: composePartMatrix(2.2, 0, dh * 0.5), color: 0x38bdf8 },
+          { geom: gasketBarGeom, matrix: composePartMatrix(leafW - 2.2, 0, dh * 0.5), color: 0x38bdf8 },
+          { geom: new THREE.BoxGeometry(leafW - 2, 6.4, 2.0), matrix: composePartMatrix(leafW * 0.5, 0, dh - 2.5), color: 0x38bdf8 },
+          { geom: wheelRimGeom, matrix: composePartMatrix(leafW * 0.5, -4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelRimGeom, matrix: composePartMatrix(leafW * 0.5, 4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelSpokeHGeom, matrix: composePartMatrix(leafW * 0.5, -4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelSpokeHGeom, matrix: composePartMatrix(leafW * 0.5, 4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelSpokeVGeom, matrix: composePartMatrix(leafW * 0.5, -4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelSpokeVGeom, matrix: composePartMatrix(leafW * 0.5, 4.6, dh * 0.64), color: 0xf59e0b },
+          { geom: wheelHubGeom, matrix: composePartMatrix(leafW * 0.5, 0, dh * 0.64), color: 0xf59e0b },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
 
-    const debrisBodyGeom = this.trackGeom(new THREE.BoxGeometry(6, 5, 3));
-    const debrisShackleGeom = this.trackGeom(new THREE.BoxGeometry(4, 2, 1.5));
-    const shearedHingeGeom = this.trackGeom(new THREE.BoxGeometry(5.5, 4.5, 4));
-    const fallenLeafGeom = this.trackGeom(new THREE.BoxGeometry(ts - 11, 20, 3.2));
-    const splinterBarGeom = this.trackGeom(new THREE.BoxGeometry(14, 4.2, 2.2));
+    const padlockDebrisGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          {
+            geom: new THREE.BoxGeometry(6, 5, 3),
+            matrix: composePartMatrix(-5, 9, 1.5, 0, 0, 0.4),
+            color: 0xef4444,
+          },
+          {
+            geom: new THREE.BoxGeometry(4, 2, 1.5),
+            matrix: composePartMatrix(2, -9, 1.0, 0, 0, -0.6),
+            color: 0x94a3b8,
+          },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+
+    const shearedHingeGeom = new THREE.BoxGeometry(5.5, 4.5, 4);
+    const splinterBarGeom = new THREE.BoxGeometry(14, 4.2, 2.2);
+    const brokenDoorGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          { geom: shearedHingeGeom, matrix: composePartMatrix(-ts / 2 + 5.5, 1, 10, 0, 0, -0.25), color: 0x94a3b8 },
+          { geom: shearedHingeGeom, matrix: composePartMatrix(-ts / 2 + 5.5, -1.5, dh - 10, 0, 0, 0.3), color: 0x94a3b8 },
+          { geom: new THREE.BoxGeometry(ts - 11, 20, 3.2), matrix: composePartMatrix(2, 11, 1.6, 0, 0, 0.22), color: 0x475569 },
+          { geom: splinterBarGeom, matrix: composePartMatrix(-6, -12, 1.4, 0, 0, -0.45), color: 0x1e2836 },
+          { geom: splinterBarGeom, matrix: composePartMatrix(9, 17, 1.2, 0, 0, 0.72), color: 0xef4444 },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+
+    const lintelZ = dh - 0.6 + lintelH * 0.5;
 
     for (const door of this.map.doors) {
       const deck = this.map.deckGrid[door.ty]?.[door.tx] ?? 'DECK_2';
@@ -1331,34 +1415,14 @@ export class ShipStructure3D {
       root.position.set(cx, -cy, 0);
       root.rotation.z = door.orientation === 'V' ? -Math.PI / 2 : 0;
 
-      const thresh = new THREE.Mesh(threshGeom, this.doorThresholdMat);
-      thresh.position.set(0, 0, 0.7);
-      root.add(thresh);
+      const frameMesh = new THREE.Mesh(doorFrameGeom, this.matVertexSolid);
+      root.add(frameMesh);
 
-      const leftJamb = new THREE.Mesh(jambGeom, this.doorJambMat);
-      leftJamb.position.set(-ts / 2 + jambW * 0.5, 0, jambH * 0.5);
-      root.add(leftJamb);
-
-      const rightJamb = new THREE.Mesh(jambGeom, this.doorJambMat);
-      rightJamb.position.set(ts / 2 - jambW * 0.5, 0, jambH * 0.5);
-      root.add(rightJamb);
-
-      const lintelZ = dh - 0.6 + lintelH * 0.5;
-      const lintelFront = new THREE.Mesh(lintelRailGeom, this.doorLintelMat);
-      lintelFront.position.set(0, -7.2, dh + 0.1);
-      const lintelBack = new THREE.Mesh(lintelRailGeom, this.doorLintelMat);
-      lintelBack.position.set(0, 7.2, dh + 0.1);
       const transomMesh = new THREE.Mesh(transomGeom, this.doorTransomMat);
       transomMesh.position.set(0, 0, lintelZ);
       transomMesh.userData.occluderOwnerKey = `DOOR:${door.id}:TRANSOM`;
       transomMesh.visible = false;
-      root.add(lintelFront, lintelBack, transomMesh);
-
-      for (const hz of [10, dh * 0.5, dh - 8]) {
-        const knuckle = new THREE.Mesh(hingeKnuckleGeom, this.steelLightMat);
-        knuckle.position.set(-ts / 2 + 4.0, 0, hz);
-        root.add(knuckle);
-      }
+      root.add(transomMesh);
 
       // Hinge pivot
       const hingePivot = new THREE.Group();
@@ -1380,11 +1444,9 @@ export class ShipStructure3D {
       leafTopMesh.position.set(leafW * 0.5, 0, dh - 0.6);
       hingePivot.add(leafTopMesh);
 
-      const hitMesh = new THREE.Mesh(
-        this.trackGeom(new THREE.BoxGeometry(leafW + 4, 15, dh + 2)),
-        this.hitProxyMat
-      );
+      const hitMesh = new THREE.Mesh(doorHitGeom, this.hitProxyMat);
       hitMesh.position.set(leafW * 0.5, 0, dh * 0.5);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'DOOR',
         targetId: door.id,
@@ -1392,95 +1454,19 @@ export class ShipStructure3D {
       };
       hingePivot.add(hitMesh);
 
-      // Normal handles (mounted on upper chest so readable both from angled 3D and top-down)
-      const normalHandles = new THREE.Group();
-      const plate = new THREE.Mesh(handlePlateGeom, this.doorJambMat);
-      plate.position.set(leafW - 6.0, 0, dh * 0.62);
-      const lever = new THREE.Mesh(handleLeverGeom, this.steelLightMat);
-      lever.position.set(leafW - 7.8, 0, dh * 0.62);
-      normalHandles.add(plate, lever);
+      const normalHandles = new THREE.Mesh(normalHandlesGeom, this.matVertexSolid);
       hingePivot.add(normalHandles);
 
-      // Locked crimson padlock + two-tone crossbar (clearly visible both overhead and at oblique angle)
-      const lockedAttach = new THREE.Group();
-      const brace = new THREE.Mesh(padlockBarGeom, this.doorBraceMat);
-      brace.position.set(leafW * 0.52, 0, dh * 0.72);
-      const lockBody = new THREE.Mesh(padlockBodyGeom, this.crimsonMat);
-      lockBody.position.set(leafW * 0.72, 0, dh * 0.72);
-      const lockCylinder = new THREE.Mesh(padlockKeyholeGeom, this.brassMat);
-      lockCylinder.position.set(leafW * 0.72, 0, dh * 0.72 - 1.1);
-      const shackleFront = new THREE.Mesh(padlockShackleGeom, this.steelLightMat);
-      shackleFront.position.set(leafW * 0.72, -3.5, dh * 0.72 + 3.8);
-      const shackleBack = new THREE.Mesh(padlockShackleGeom, this.steelLightMat);
-      shackleBack.position.set(leafW * 0.72, 3.5, dh * 0.72 + 3.8);
-      lockedAttach.add(brace, lockBody, lockCylinder, shackleFront, shackleBack);
+      const lockedAttach = new THREE.Mesh(lockedAttachGeom, this.matVertexSolid);
       hingePivot.add(lockedAttach);
 
-      // Watertight brass 4-spoke wheel + cyan gasket frame
-      const watertightAttach = new THREE.Group();
-      const gLeft = new THREE.Mesh(gasketBarGeom, this.cyanTrimMat);
-      gLeft.position.set(2.2, 0, dh * 0.5);
-      const gRight = new THREE.Mesh(gasketBarGeom, this.cyanTrimMat);
-      gRight.position.set(leafW - 2.2, 0, dh * 0.5);
-      const gTop = new THREE.Mesh(gasketTopBotGeom, this.cyanTrimMat);
-      gTop.position.set(leafW * 0.5, 0, dh - 2.5);
-      const wheelFront = new THREE.Mesh(wheelRimGeom, this.brassMat);
-      wheelFront.position.set(leafW * 0.5, -4.6, dh * 0.64);
-      const wheelBack = new THREE.Mesh(wheelRimGeom, this.brassMat);
-      wheelBack.position.set(leafW * 0.5, 4.6, dh * 0.64);
-      const spokeHF = new THREE.Mesh(wheelSpokeHGeom, this.brassMat);
-      spokeHF.position.set(leafW * 0.5, -4.6, dh * 0.64);
-      const spokeHB = new THREE.Mesh(wheelSpokeHGeom, this.brassMat);
-      spokeHB.position.set(leafW * 0.5, 4.6, dh * 0.64);
-      const spokeVF = new THREE.Mesh(wheelSpokeVGeom, this.brassMat);
-      spokeVF.position.set(leafW * 0.5, -4.6, dh * 0.64);
-      const spokeVB = new THREE.Mesh(wheelSpokeVGeom, this.brassMat);
-      spokeVB.position.set(leafW * 0.5, 4.6, dh * 0.64);
-      const hub = new THREE.Mesh(wheelHubGeom, this.brassMat);
-      hub.position.set(leafW * 0.5, 0, dh * 0.64);
-      watertightAttach.add(
-        gLeft,
-        gRight,
-        gTop,
-        wheelFront,
-        wheelBack,
-        spokeHF,
-        spokeHB,
-        spokeVF,
-        spokeVB,
-        hub
-      );
+      const watertightAttach = new THREE.Mesh(watertightAttachGeom, this.matVertexSolid);
       hingePivot.add(watertightAttach);
 
-      // Cut padlock debris
-      const padlockDebris = new THREE.Group();
-      const cutBody = new THREE.Mesh(debrisBodyGeom, this.crimsonMat);
-      cutBody.position.set(-5, 9, 1.5);
-      cutBody.rotation.z = 0.4;
-      const cutShackle = new THREE.Mesh(debrisShackleGeom, this.steelLightMat);
-      cutShackle.position.set(2, -9, 1.0);
-      cutShackle.rotation.z = -0.6;
-      padlockDebris.add(cutBody, cutShackle);
+      const padlockDebris = new THREE.Mesh(padlockDebrisGeom, this.matVertexSolid);
       root.add(padlockDebris);
 
-      // Broken smashed doorway group
-      const brokenGroup = new THREE.Group();
-      const shLow = new THREE.Mesh(shearedHingeGeom, this.steelLightMat);
-      shLow.position.set(-ts / 2 + 5.5, 1, 10);
-      shLow.rotation.z = -0.25;
-      const shHigh = new THREE.Mesh(shearedHingeGeom, this.steelLightMat);
-      shHigh.position.set(-ts / 2 + 5.5, -1.5, dh - 10);
-      shHigh.rotation.z = 0.3;
-      const fallenLeaf = new THREE.Mesh(fallenLeafGeom, this.splinterWoodMat);
-      fallenLeaf.position.set(2, 11, 1.6);
-      fallenLeaf.rotation.z = 0.22;
-      const splinter1 = new THREE.Mesh(splinterBarGeom, this.doorJambMat);
-      splinter1.position.set(-6, -12, 1.4);
-      splinter1.rotation.z = -0.45;
-      const splinter2 = new THREE.Mesh(splinterBarGeom, this.crimsonMat);
-      splinter2.position.set(9, 17, 1.2);
-      splinter2.rotation.z = 0.72;
-      brokenGroup.add(shLow, shHigh, fallenLeaf, splinter1, splinter2);
+      const brokenGroup = new THREE.Mesh(brokenDoorGeom, this.matVertexSolid);
       root.add(brokenGroup);
 
       // CRITICAL: WebGPURenderer sets groupOrder from any traversed Group.renderOrder;
@@ -1574,40 +1560,47 @@ export class ShipStructure3D {
 
   private buildStairwells(): void {
     // Strictly <= 43.6 x 43.6px footprint (within 44x44 tile bounds) so collars never clip adjacent walls/doors
-    const collarFBGeom = this.trackGeom(new THREE.BoxGeometry(43.6, 2.8, 1.8));
-    const collarLRGeom = this.trackGeom(new THREE.BoxGeometry(2.8, 38.0, 1.8));
-    const trimRingFBGeom = this.trackGeom(new THREE.BoxGeometry(43.0, 1.2, 0.6));
-    const trimRingLRGeom = this.trackGeom(new THREE.BoxGeometry(1.2, 41.0, 0.6));
+    const collarFBGeom = new THREE.BoxGeometry(43.6, 2.8, 1.8);
+    const collarLRGeom = new THREE.BoxGeometry(2.8, 38.0, 1.8);
+    const trimRingFBGeom = new THREE.BoxGeometry(43.0, 1.2, 0.6);
+    const trimRingLRGeom = new THREE.BoxGeometry(1.2, 41.0, 0.6);
 
-    // Recessed DOWN shaft walls + floor + corner ribs
-    const shaftWallFBGeom = this.trackGeom(new THREE.BoxGeometry(39.6, 1.4, 34.4));
-    const shaftWallLRGeom = this.trackGeom(new THREE.BoxGeometry(1.4, 39.6, 34.4));
-    const shaftRibGeom = this.trackGeom(new THREE.BoxGeometry(1.6, 1.6, 32.0));
-    const shaftBottomGeom = this.trackGeom(new THREE.PlaneGeometry(40, 40));
+    const shaftWallFBGeom = new THREE.BoxGeometry(39.6, 1.4, 34.4);
+    const shaftWallLRGeom = new THREE.BoxGeometry(1.4, 39.6, 34.4);
+    const shaftRibGeom = new THREE.BoxGeometry(1.6, 1.6, 32.0);
+    const shaftBottomGeom = new THREE.PlaneGeometry(40, 40);
 
-    // Crisp separated steps: pitch 5.4 > tread depth 4.5 (leaving 0.9px shadow/riser seam per step)
-    const stepTreadGeom = this.trackGeom(new THREE.BoxGeometry(31.6, 4.5, 2.2));
-    const stepRiserGeom = this.trackGeom(new THREE.BoxGeometry(31.6, 1.1, 5.2));
-    const stepNosingGeom = this.trackGeom(new THREE.BoxGeometry(31.6, 1.2, 0.65));
-    const lipWarningGeom = this.trackGeom(new THREE.BoxGeometry(31.6, 1.9, 1.0));
-    const stringerGeom = this.trackGeom(new THREE.BoxGeometry(2.0, 34.0, 3.0));
+    const stepTreadGeom = new THREE.BoxGeometry(31.6, 4.5, 2.2);
+    const stepRiserGeom = new THREE.BoxGeometry(31.6, 1.1, 5.2);
+    const stepNosingGeom = new THREE.BoxGeometry(31.6, 1.2, 0.65);
+    const lipWarningGeom = new THREE.BoxGeometry(31.6, 1.9, 1.0);
+    const stringerGeom = new THREE.BoxGeometry(2.0, 34.0, 3.0);
 
-    const railPostGeom = this.trackGeom(new THREE.CylinderGeometry(0.95, 0.95, 7.6, 6));
+    const railPostGeom = new THREE.CylinderGeometry(0.95, 0.95, 7.6, 6);
     railPostGeom.rotateX(Math.PI / 2);
-    const sideRailGeom = this.trackGeom(new THREE.CylinderGeometry(1.05, 1.05, 37.5, 6));
-    const backRailGeom = this.trackGeom(new THREE.CylinderGeometry(1.05, 1.05, 37.2, 6));
+    const sideRailGeom = new THREE.CylinderGeometry(1.05, 1.05, 37.5, 6);
+    const backRailGeom = new THREE.CylinderGeometry(1.05, 1.05, 37.2, 6);
     backRailGeom.rotateZ(Math.PI / 2);
 
-    // Compact UP portal threshold frame (leaves all 6 ascending treads 100% uncovered from top-down!)
-    const upApronGeom = this.trackGeom(new THREE.PlaneGeometry(38.0, 38.0));
-    const upPortalJambGeom = this.trackGeom(new THREE.BoxGeometry(3.2, 6.0, 28.5));
-    const upPortalBeamGeom = this.trackGeom(new THREE.BoxGeometry(38.4, 6.0, 3.2));
-    const upPortalThroatGeom = this.trackGeom(new THREE.PlaneGeometry(32.0, 24.0));
-    const upSideRailGeom = this.trackGeom(new THREE.CylinderGeometry(1.05, 1.05, 36.0, 6));
+    const upApronGeom = new THREE.PlaneGeometry(38.0, 38.0);
+    const upPortalJambGeom = new THREE.BoxGeometry(3.2, 6.0, 28.5);
+    const upPortalBeamGeom = new THREE.BoxGeometry(38.4, 6.0, 3.2);
+    const upPortalThroatGeom = new THREE.PlaneGeometry(32.0, 24.0);
+    const upSideRailGeom = new THREE.CylinderGeometry(1.05, 1.05, 36.0, 6);
+
     const upHatchRimH = 1.4;
-    const upHatchFrontGeom = this.trackGeom(new THREE.BoxGeometry(43.6, 1.4, upHatchRimH));
-    const upHatchBackGeom = this.trackGeom(new THREE.BoxGeometry(43.6, 1.4, upHatchRimH));
-    const upHatchSideGeom = this.trackGeom(new THREE.BoxGeometry(1.4, 43.6, upHatchRimH));
+    const hatchRimZ = this.wallHeight - upHatchRimH * 0.5;
+    const upHatchWallsGeom = this.trackGeom(
+      mergeGeometries(
+        [
+          { geom: new THREE.BoxGeometry(43.6, 1.4, upHatchRimH), matrix: composePartMatrix(0, -21.2, hatchRimZ) },
+          { geom: new THREE.BoxGeometry(43.6, 1.4, upHatchRimH), matrix: composePartMatrix(0, 21.2, hatchRimZ) },
+          { geom: new THREE.BoxGeometry(1.4, 43.6, upHatchRimH), matrix: composePartMatrix(-21.2, 0, hatchRimZ) },
+          { geom: new THREE.BoxGeometry(1.4, 43.6, upHatchRimH), matrix: composePartMatrix(21.2, 0, hatchRimZ) },
+        ],
+        { vertexColors: false, disposeInputs: true }
+      )
+    );
     const upHatchCapGeom = this.trackGeom(new THREE.PlaneGeometry(44.0, 44.0));
     upHatchCapGeom.rotateX(Math.PI);
 
@@ -1621,30 +1614,14 @@ export class ShipStructure3D {
     arrowShape.lineTo(-1.7, -1.2);
     arrowShape.lineTo(-4.2, -1.2);
     arrowShape.closePath();
-    const chevronGeom = this.trackGeom(
-      new THREE.ExtrudeGeometry(arrowShape, {
-        depth: 0.7,
-        bevelEnabled: false,
-      })
-    );
+    const chevronGeom = new THREE.ExtrudeGeometry(arrowShape, {
+      depth: 0.7,
+      bevelEnabled: false,
+    });
 
-    // Depth-graded step palettes so stairs read unambiguously as ascending or descending
-    const downStepMats = [0x5e728b, 0x4f6178, 0x415064, 0x344153, 0x273241, 0x1c2532].map(
-      (hex) => createShipWorldMaterial(this.shipUniforms, { color: hex, roughness: 0.68, metalness: 0.35 }).material
-    );
-    const upStepMats = [0x334256, 0x3e5068, 0x495e79, 0x556c8a, 0x617b9c, 0x6f8bae].map(
-      (hex) => createShipWorldMaterial(this.shipUniforms, { color: hex, roughness: 0.68, metalness: 0.35 }).material
-    );
-    const downRiserMat = createShipWorldMaterial(this.shipUniforms, {
-      color: 0x0e1520,
-      roughness: 0.78,
-      metalness: 0.25,
-    }).material;
-    const stringerMat = createShipWorldMaterial(this.shipUniforms, {
-      color: 0x233041,
-      roughness: 0.68,
-      metalness: 0.45,
-    }).material;
+    const downStepHexes = [0x5e728b, 0x4f6178, 0x415064, 0x344153, 0x273241, 0x1c2532];
+    const upStepHexes = [0x334256, 0x3e5068, 0x495e79, 0x556c8a, 0x617b9c, 0x6f8bae];
+
     const downTrimMat = createShipWorldMaterial(this.shipUniforms, {
       color: 0x38bdf8,
       emissiveColor: 0x38bdf8,
@@ -1689,10 +1666,6 @@ export class ShipStructure3D {
     });
 
     this.stairMaterials.push(
-      ...downStepMats,
-      ...upStepMats,
-      downRiserMat,
-      stringerMat,
       downTrimMat,
       upTrimMat,
       downAccentMat,
@@ -1701,220 +1674,155 @@ export class ShipStructure3D {
       this.stairIncomingAccentBundle.material
     );
 
+    const collarParts = (): MergeGeometryPart[] => [
+      { geom: collarFBGeom, matrix: composePartMatrix(0, 20.4, 0.9), color: 0x1e2836 },
+      { geom: collarFBGeom, matrix: composePartMatrix(0, -20.4, 0.9), color: 0x1e2836 },
+      { geom: collarLRGeom, matrix: composePartMatrix(-20.4, 0, 0.9), color: 0x1e2836 },
+      { geom: collarLRGeom, matrix: composePartMatrix(20.4, 0, 0.9), color: 0x1e2836 },
+    ];
+    const trimRingParts = (): MergeGeometryPart[] => [
+      { geom: trimRingFBGeom, matrix: composePartMatrix(0, 21.1, 1.9) },
+      { geom: trimRingFBGeom, matrix: composePartMatrix(0, -21.1, 1.9) },
+      { geom: trimRingLRGeom, matrix: composePartMatrix(-21.1, 0, 1.9) },
+      { geom: trimRingLRGeom, matrix: composePartMatrix(21.1, 0, 1.9) },
+    ];
+
+    // Pre-build 1 cached DOWN shaft body + trim + accent geometry shared across all DOWN stairwells
+    const downBodyParts: MergeGeometryPart[] = [
+      ...collarParts(),
+      { geom: shaftWallFBGeom, matrix: composePartMatrix(0, 19.5, -17), color: 0x0b121c },
+      { geom: shaftWallFBGeom, matrix: composePartMatrix(0, -19.5, -17), color: 0x0b121c },
+      { geom: shaftWallLRGeom, matrix: composePartMatrix(-19.5, 0, -17), color: 0x0b121c },
+      { geom: shaftWallLRGeom, matrix: composePartMatrix(19.5, 0, -17), color: 0x0b121c },
+      { geom: shaftBottomGeom, matrix: composePartMatrix(0, 0, -34.0), color: 0x030508 },
+      { geom: stringerGeom, matrix: composePartMatrix(-16.8, 0.5, -17.0, -0.78, 0, 0), color: 0x233041 },
+      { geom: stringerGeom, matrix: composePartMatrix(16.8, 0.5, -17.0, -0.78, 0, 0), color: 0x233041 },
+      { geom: sideRailGeom, matrix: composePartMatrix(-18.6, 0.4, 7.6), color: 0x94a3b8 },
+      { geom: sideRailGeom, matrix: composePartMatrix(18.6, 0.4, 7.6), color: 0x94a3b8 },
+      { geom: backRailGeom, matrix: composePartMatrix(0, 19.1, 7.6), color: 0x94a3b8 },
+    ];
+    for (const [rx, ry] of [[-18.2, -18.2], [18.2, -18.2], [-18.2, 18.2], [18.2, 18.2]]) {
+      downBodyParts.push({ geom: shaftRibGeom, matrix: composePartMatrix(rx, ry, -16.5), color: 0x1e2836 });
+    }
+    for (const [px, py] of [[-18.6, -17.5], [-18.6, 0.5], [-18.6, 19.1], [18.6, -17.5], [18.6, 0.5], [18.6, 19.1]]) {
+      downBodyParts.push({ geom: railPostGeom, matrix: composePartMatrix(px, py, 4.1), color: 0x94a3b8 });
+    }
+    const downTrimParts: MergeGeometryPart[] = [
+      ...trimRingParts(),
+      { geom: chevronGeom, matrix: composePartMatrix(0, -19.8, 1.9, 0, 0, 0, 0.72, 0.68, 1) },
+    ];
+    const downAccentParts: MergeGeometryPart[] = [
+      { geom: lipWarningGeom, matrix: composePartMatrix(0, -17.4, 1.35) },
+    ];
+    for (let i = 0; i < 6; i++) {
+      const sy = -13.5 + i * 5.4;
+      const sz = -3.8 - i * 5.2;
+      downBodyParts.push({ geom: stepTreadGeom, matrix: composePartMatrix(0, sy, sz), color: downStepHexes[i] });
+      downBodyParts.push({ geom: stepRiserGeom, matrix: composePartMatrix(0, sy - 2.0, sz - 2.6), color: 0x0e1520 });
+      if (i === 0) {
+        downAccentParts.push({ geom: stepNosingGeom, matrix: composePartMatrix(0, sy - 1.65, sz + 1.15) });
+      } else {
+        downTrimParts.push({ geom: stepNosingGeom, matrix: composePartMatrix(0, sy - 1.65, sz + 1.15) });
+      }
+    }
+
+    const downBodyGeom = this.trackGeom(mergeGeometries(downBodyParts, { vertexColors: true }));
+    const downTrimGeom = this.trackGeom(mergeGeometries(downTrimParts, { vertexColors: false }));
+    const downAccentGeom = this.trackGeom(mergeGeometries(downAccentParts, { vertexColors: false }));
+
+    // Pre-build 1 cached UP shaft body + trim + accent geometry shared across all UP stairwells
+    const upBodyParts: MergeGeometryPart[] = [
+      ...collarParts(),
+      { geom: upApronGeom, matrix: composePartMatrix(0, 0, 0.25), color: 0x18212f },
+      { geom: stringerGeom, matrix: composePartMatrix(-16.8, -0.5, 13.0, 0.65, 0, 0), color: 0x233041 },
+      { geom: stringerGeom, matrix: composePartMatrix(16.8, -0.5, 13.0, 0.65, 0, 0), color: 0x233041 },
+      { geom: upPortalJambGeom, matrix: composePartMatrix(-17.6, 18.2, 14.25), color: 0x1e2836 },
+      { geom: upPortalJambGeom, matrix: composePartMatrix(17.6, 18.2, 14.25), color: 0x1e2836 },
+      { geom: upPortalBeamGeom, matrix: composePartMatrix(0, 18.2, 27.2), color: 0x1e2836 },
+      { geom: upPortalThroatGeom, matrix: composePartMatrix(0, 20.6, 14.5, Math.PI / 2, 0, 0), color: 0x030508 },
+      { geom: upPortalThroatGeom, matrix: composePartMatrix(0, 21.1, 14.5, -Math.PI / 2, 0, 0), color: 0x1e2836 },
+      { geom: upSideRailGeom, matrix: composePartMatrix(-18.8, -1.5, 14.5, 0.64, 0, 0), color: 0x94a3b8 },
+      { geom: upSideRailGeom, matrix: composePartMatrix(18.8, -1.5, 14.5, 0.64, 0, 0), color: 0x94a3b8 },
+    ];
+    for (const [px, py, pz] of [[-18.8, -16.5, 4.4], [18.8, -16.5, 4.4], [-18.8, 12.0, 22.0], [18.8, 12.0, 22.0]]) {
+      upBodyParts.push({ geom: railPostGeom, matrix: composePartMatrix(px, py, pz), color: 0x94a3b8 });
+    }
+    const upTrimParts: MergeGeometryPart[] = [
+      ...trimRingParts(),
+      { geom: chevronGeom, matrix: composePartMatrix(0, 18.2, 28.85, 0, 0, 0, 0.78, 0.72, 1) },
+    ];
+    const upAccentParts: MergeGeometryPart[] = [];
+    for (let i = 0; i < 6; i++) {
+      const sy = -14.0 + i * 5.2;
+      const sz = 2.4 + i * 4.0;
+      upBodyParts.push({ geom: stepTreadGeom, matrix: composePartMatrix(0, sy, sz), color: upStepHexes[i] });
+      upBodyParts.push({ geom: stepRiserGeom, matrix: composePartMatrix(0, sy - 2.0, sz - 1.6), color: 0x0e1520 });
+      upAccentParts.push({ geom: stepNosingGeom, matrix: composePartMatrix(0, sy - 1.65, sz + 1.15) });
+    }
+
+    const upBodyGeom = this.trackGeom(mergeGeometries(upBodyParts, { vertexColors: true }));
+    const upTrimGeom = this.trackGeom(mergeGeometries(upTrimParts, { vertexColors: false }));
+    const upAccentGeom = this.trackGeom(mergeGeometries(upAccentParts, { vertexColors: false }));
+
+    // Dispose shared primitive templates now that both DOWN & UP cached geometries are built
+    for (const g of [
+      collarFBGeom,
+      collarLRGeom,
+      trimRingFBGeom,
+      trimRingLRGeom,
+      shaftWallFBGeom,
+      shaftWallLRGeom,
+      shaftRibGeom,
+      shaftBottomGeom,
+      stepTreadGeom,
+      stepRiserGeom,
+      stepNosingGeom,
+      lipWarningGeom,
+      stringerGeom,
+      railPostGeom,
+      sideRailGeom,
+      backRailGeom,
+      upApronGeom,
+      upPortalJambGeom,
+      upPortalBeamGeom,
+      upPortalThroatGeom,
+      upSideRailGeom,
+      chevronGeom,
+    ]) {
+      g.dispose();
+    }
+
+    const downHitGeom = this.trackGeom(new THREE.BoxGeometry(40, 40, 40));
+    const upHitGeom = this.trackGeom(new THREE.BoxGeometry(40, 40, 48));
+
     for (const st of this.map.stairwells) {
       const root = new THREE.Group();
       root.position.set(st.x, -st.y, 0);
       root.rotation.z = this.getStairApproachRotation(st);
       root.renderOrder = 3;
 
-      const trimMat = st.direction === 'DOWN' ? downTrimMat : upTrimMat;
-      const accentMat = st.direction === 'DOWN' ? downAccentMat : upAccentMat;
-      const trimMeshes: THREE.Mesh[] = [];
-      const accentMeshes: THREE.Mesh[] = [];
+      const isDown = st.direction === 'DOWN';
+      const trimMat = isDown ? downTrimMat : upTrimMat;
+      const accentMat = isDown ? downAccentMat : upAccentMat;
 
-      // Perimeter safety coaming collar strictly within ±21.8px
-      const cTop = new THREE.Mesh(collarFBGeom, this.doorJambMat);
-      cTop.position.set(0, 20.4, 0.9);
-      const cBot = new THREE.Mesh(collarFBGeom, this.doorJambMat);
-      cBot.position.set(0, -20.4, 0.9);
-      const cLeft = new THREE.Mesh(collarLRGeom, this.doorJambMat);
-      cLeft.position.set(-20.4, 0, 0.9);
-      const cRight = new THREE.Mesh(collarLRGeom, this.doorJambMat);
-      cRight.position.set(20.4, 0, 0.9);
-      root.add(cTop, cBot, cLeft, cRight);
-
-      // Bright perimeter trim stripe (outer edge ±21.7px)
-      const tTop = new THREE.Mesh(trimRingFBGeom, trimMat);
-      tTop.position.set(0, 21.1, 1.9);
-      const tBot = new THREE.Mesh(trimRingFBGeom, trimMat);
-      tBot.position.set(0, -21.1, 1.9);
-      const tLeft = new THREE.Mesh(trimRingLRGeom, trimMat);
-      tLeft.position.set(-21.1, 0, 1.9);
-      const tRight = new THREE.Mesh(trimRingLRGeom, trimMat);
-      tRight.position.set(21.1, 0, 1.9);
-      trimMeshes.push(tTop, tBot, tLeft, tRight);
-      root.add(tTop, tBot, tLeft, tRight);
+      const bodyMesh = new THREE.Mesh(isDown ? downBodyGeom : upBodyGeom, this.matVertexSolid);
+      const trimMesh = new THREE.Mesh(isDown ? downTrimGeom : upTrimGeom, trimMat);
+      const accentMesh = new THREE.Mesh(isDown ? downAccentGeom : upAccentGeom, accentMat);
+      root.add(bodyMesh, trimMesh, accentMesh);
 
       let upHatchGroup: THREE.Group | undefined;
-
-      if (st.direction === 'DOWN') {
-        // Enclosed recessed shaft (z = -34 .. 0) + opaque floor pan + structural corner pilasters
-        const wallNorth = new THREE.Mesh(shaftWallFBGeom, this.shaftDarkMat);
-        wallNorth.position.set(0, 19.5, -17);
-        const wallSouth = new THREE.Mesh(shaftWallFBGeom, this.shaftDarkMat);
-        wallSouth.position.set(0, -19.5, -17);
-        const wallWest = new THREE.Mesh(shaftWallLRGeom, this.shaftDarkMat);
-        wallWest.position.set(-19.5, 0, -17);
-        const wallEast = new THREE.Mesh(shaftWallLRGeom, this.shaftDarkMat);
-        wallEast.position.set(19.5, 0, -17);
-        const shaftFloor = new THREE.Mesh(shaftBottomGeom, this.shaftFloorMat);
-        shaftFloor.position.set(0, 0, -34.0);
-        root.add(wallNorth, wallSouth, wallWest, wallEast, shaftFloor);
-
-        for (const [rx, ry] of [
-          [-18.2, -18.2],
-          [18.2, -18.2],
-          [-18.2, 18.2],
-          [18.2, 18.2],
-        ]) {
-          const rib = new THREE.Mesh(shaftRibGeom, this.doorJambMat);
-          rib.position.set(rx, ry, -16.5);
-          root.add(rib);
-        }
-
-        // Angled interior steel stair stringers along shaft sides
-        const stringerL = new THREE.Mesh(stringerGeom, stringerMat);
-        stringerL.position.set(-16.8, 0.5, -17.0);
-        stringerL.rotation.x = -0.78;
-        const stringerR = new THREE.Mesh(stringerGeom, stringerMat);
-        stringerR.position.set(16.8, 0.5, -17.0);
-        stringerR.rotation.x = -0.78;
-        root.add(stringerL, stringerR);
-
-        // Amber entrance safety lip inside top edge of shaft opening
-        const lip = new THREE.Mesh(lipWarningGeom, accentMat);
-        lip.position.set(0, -17.4, 1.35);
-        accentMeshes.push(lip);
-        root.add(lip);
-
-        // 6 Descending treads with vertical risers & progressive depth shading
-        for (let i = 0; i < 6; i++) {
-          const sy = -13.5 + i * 5.4;
-          const sz = -3.8 - i * 5.2;
-          const stepMesh = new THREE.Mesh(stepTreadGeom, downStepMats[i]);
-          stepMesh.position.set(0, sy, sz);
-          const riserMesh = new THREE.Mesh(stepRiserGeom, downRiserMat);
-          riserMesh.position.set(0, sy - 2.0, sz - 2.6);
-          const nosing = new THREE.Mesh(stepNosingGeom, i === 0 ? accentMat : trimMat);
-          nosing.position.set(0, sy - 1.65, sz + 1.15);
-          if (i === 0) accentMeshes.push(nosing);
-          else trimMeshes.push(nosing);
-          root.add(stepMesh, riserMesh, nosing);
-        }
-
-        // 3-sided tubular safety guardrail (open on south entrance -Y)
-        const railZ = 7.6;
-        const leftRail = new THREE.Mesh(sideRailGeom, this.stairRailMat);
-        leftRail.position.set(-18.6, 0.4, railZ);
-        const rightRail = new THREE.Mesh(sideRailGeom, this.stairRailMat);
-        rightRail.position.set(18.6, 0.4, railZ);
-        const backRail = new THREE.Mesh(backRailGeom, this.stairRailMat);
-        backRail.position.set(0, 19.1, railZ);
-        root.add(leftRail, rightRail, backRail);
-
-        for (const [px, py] of [
-          [-18.6, -17.5],
-          [-18.6, 0.5],
-          [-18.6, 19.1],
-          [18.6, -17.5],
-          [18.6, 0.5],
-          [18.6, 19.1],
-        ]) {
-          const post = new THREE.Mesh(railPostGeom, this.stairRailMat);
-          post.position.set(px, py, 4.1);
-          root.add(post);
-        }
-
-        // Crisp downward approach chevron centered cleanly on south collar (-Y)
-        const chevron = new THREE.Mesh(chevronGeom, trimMat);
-        chevron.position.set(0, -19.8, 1.9);
-        chevron.scale.set(0.72, 0.68, 1);
-        trimMeshes.push(chevron);
-        root.add(chevron);
-      } else {
-        // UP staircase: recessed base pan + 6 clear ascending treads + compact far-edge upper landing portal
-        const apron = new THREE.Mesh(upApronGeom, this.stairRiserMat);
-        apron.position.set(0, 0, 0.25);
-        root.add(apron);
-
-        const stringerL = new THREE.Mesh(stringerGeom, stringerMat);
-        stringerL.position.set(-16.8, -0.5, 13.0);
-        stringerL.rotation.x = 0.65;
-        const stringerR = new THREE.Mesh(stringerGeom, stringerMat);
-        stringerR.position.set(16.8, -0.5, 13.0);
-        stringerR.rotation.x = 0.65;
-        root.add(stringerL, stringerR);
-
-        // 6 Ascending steps (y = -14.0 .. +12.0, completely uncovered from straight top-down!)
-        for (let i = 0; i < 6; i++) {
-          const sy = -14.0 + i * 5.2;
-          const sz = 2.4 + i * 4.0;
-          const stepMesh = new THREE.Mesh(stepTreadGeom, upStepMats[i]);
-          stepMesh.position.set(0, sy, sz);
-          const riserMesh = new THREE.Mesh(stepRiserGeom, downRiserMat);
-          riserMesh.position.set(0, sy - 2.0, sz - 1.6);
-          const nosing = new THREE.Mesh(stepNosingGeom, accentMat);
-          nosing.position.set(0, sy - 1.65, sz + 1.15);
-          accentMeshes.push(nosing);
-          root.add(stepMesh, riserMesh, nosing);
-        }
-
-        // Compact Upper Bulkhead Portal Frame at far +Y edge (y = +15.2 .. +21.2)
-        const portalJambL = new THREE.Mesh(upPortalJambGeom, this.doorJambMat);
-        portalJambL.position.set(-17.6, 18.2, 14.25);
-        const portalJambR = new THREE.Mesh(upPortalJambGeom, this.doorJambMat);
-        portalJambR.position.set(17.6, 18.2, 14.25);
-        const portalBeam = new THREE.Mesh(upPortalBeamGeom, this.doorJambMat);
-        portalBeam.position.set(0, 18.2, 27.2);
-        const portalThroat = new THREE.Mesh(upPortalThroatGeom, this.shaftFloorMat);
-        portalThroat.position.set(0, 20.6, 14.5);
-        portalThroat.rotation.x = Math.PI / 2;
-        const portalBack = new THREE.Mesh(upPortalThroatGeom, this.doorJambMat);
-        portalBack.position.set(0, 21.1, 14.5);
-        portalBack.rotation.x = -Math.PI / 2;
-        root.add(portalJambL, portalJambR, portalBeam, portalThroat, portalBack);
-
-        // Angled side handrails along outer stringer line (no intersection with portal jambs)
-        const upRailL = new THREE.Mesh(upSideRailGeom, this.stairRailMat);
-        upRailL.position.set(-18.8, -1.5, 14.5);
-        upRailL.rotation.x = 0.64;
-        const upRailR = new THREE.Mesh(upSideRailGeom, this.stairRailMat);
-        upRailR.position.set(18.8, -1.5, 14.5);
-        upRailR.rotation.x = 0.64;
-        root.add(upRailL, upRailR);
-
-        for (const [px, py, pz] of [
-          [-18.8, -16.5, 4.4],
-          [18.8, -16.5, 4.4],
-          [-18.8, 12.0, 22.0],
-          [18.8, 12.0, 22.0],
-        ]) {
-          const post = new THREE.Mesh(railPostGeom, this.stairRailMat);
-          post.position.set(px, py, pz);
-          root.add(post);
-        }
-
-        // Crisp upward chevron seated neatly on upper portal lintel (+Y)
-        const chevron = new THREE.Mesh(chevronGeom, trimMat);
-        chevron.position.set(0, 18.2, 28.85);
-        chevron.scale.set(0.78, 0.72, 1);
-        trimMeshes.push(chevron);
-        root.add(chevron);
-
-        // Flush ceiling-level coaming collar & cap above UP staircase
+      if (!isDown) {
         upHatchGroup = new THREE.Group();
-        const hatchRimZ = this.wallHeight - upHatchRimH * 0.5;
-        const frontHeader = new THREE.Mesh(upHatchFrontGeom, this.doorTransomMat);
-        frontHeader.position.set(0, -21.2, hatchRimZ);
-        const backWall = new THREE.Mesh(upHatchBackGeom, this.doorTransomMat);
-        backWall.position.set(0, 21.2, hatchRimZ);
-        const leftWall = new THREE.Mesh(upHatchSideGeom, this.doorTransomMat);
-        leftWall.position.set(-21.2, 0, hatchRimZ);
-        const rightWall = new THREE.Mesh(upHatchSideGeom, this.doorTransomMat);
-        rightWall.position.set(21.2, 0, hatchRimZ);
+        const hatchWalls = new THREE.Mesh(upHatchWallsGeom, this.doorTransomMat);
         const hatchCap = new THREE.Mesh(upHatchCapGeom, this.ceilingMat);
         hatchCap.position.set(0, 0, this.wallHeight);
-        upHatchGroup.add(frontHeader, backWall, leftWall, rightWall, hatchCap);
+        upHatchGroup.add(hatchWalls, hatchCap);
         root.add(upHatchGroup);
       }
 
-      const hitMesh = new THREE.Mesh(
-        this.trackGeom(
-          new THREE.BoxGeometry(40, 40, st.direction === 'UP' ? 48 : 40)
-        ),
-        this.hitProxyMat
-      );
-      hitMesh.position.set(0, 0, st.direction === 'UP' ? 24 : 10);
+      const hitMesh = new THREE.Mesh(isDown ? downHitGeom : upHitGeom, this.hitProxyMat);
+      hitMesh.position.set(0, 0, isDown ? 10 : 24);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'STAIRWELL',
         targetId: st.id,
@@ -1938,8 +1846,8 @@ export class ShipStructure3D {
         root,
         upHatchGroup,
         hitMesh,
-        trimMeshes,
-        accentMeshes,
+        trimMeshes: [trimMesh],
+        accentMeshes: [accentMesh],
         baseTrimMat: trimMat,
         baseAccentMat: accentMat,
         wasComing: false,
@@ -2034,9 +1942,12 @@ export class ShipStructure3D {
     timeSec: number,
     peekOpenDoorId?: string | null,
     ceilingsVisible = false,
-    isFirstPerson = false
+    isFirstPerson = false,
+    viewCull?: ViewCull2D
   ): void {
     if (this.disposed) return;
+
+    const cull = viewCull ?? createTopDownCull2D(camX, camY, halfW + 48, halfH + 48);
 
     // 1. Toggle per-deck walls, ceilings & Deck 3 exterior wedges/railings
     for (const [deck, dw] of this.deckWalls) {
@@ -2048,15 +1959,9 @@ export class ShipStructure3D {
     this.deck3ExteriorGroup.visible = renderDeck === 'DECK_3';
 
     // 2. Synchronize 3D door rigs
-    const doorPadX = halfW + 96;
-    const doorPadY = halfH + 96;
     for (let i = 0; i < this.doorRigs.length; i++) {
       const rig = this.doorRigs[i];
-      if (rig.deck !== renderDeck) {
-        rig.root.visible = false;
-        continue;
-      }
-      if (Math.abs(rig.cx - camX) > doorPadX || Math.abs(rig.cy - camY) > doorPadY) {
+      if (rig.deck !== renderDeck || !isSphereInViewCull2D(rig.cx, rig.cy, 52, cull)) {
         rig.root.visible = false;
         continue;
       }
@@ -2105,11 +2010,7 @@ export class ShipStructure3D {
     }
     for (let i = 0; i < this.stairRigs.length; i++) {
       const sr = this.stairRigs[i];
-      if (sr.deck !== renderDeck) {
-        sr.root.visible = false;
-        continue;
-      }
-      if (Math.abs(sr.x - camX) > doorPadX || Math.abs(sr.y - camY) > doorPadY) {
+      if (sr.deck !== renderDeck || !isSphereInViewCull2D(sr.x, sr.y, 52, cull)) {
         sr.root.visible = false;
         continue;
       }
@@ -2137,6 +2038,28 @@ export class ShipStructure3D {
         sr.wasComing = false;
       }
     }
+  }
+
+  public getWarmupMaterials(): Array<{ material: THREE.Material; needsColor: boolean }> {
+    const out: Array<{ material: THREE.Material; needsColor: boolean }> = [
+      { material: this.wallSidesMat, needsColor: true },
+      { material: this.ceilingMat, needsColor: false },
+      { material: this.blackCapMat, needsColor: false },
+      { material: this.matVertexSolid, needsColor: true },
+      { material: this.doorLeafMaterials.normal, needsColor: false },
+      { material: this.doorLeafMaterials.locked, needsColor: false },
+      { material: this.doorLeafMaterials.watertight, needsColor: false },
+      { material: this.doorTopCapMaterials.normal, needsColor: false },
+      { material: this.doorTopCapMaterials.locked, needsColor: false },
+      { material: this.doorTopCapMaterials.watertight, needsColor: false },
+      { material: this.doorTransomMat, needsColor: false },
+      { material: this.deck3HullMat, needsColor: true },
+      { material: this.deck3RailMat, needsColor: true },
+    ];
+    for (const m of this.stairMaterials) {
+      out.push({ material: m, needsColor: false });
+    }
+    return out;
   }
 
   public dispose(): void {
@@ -2192,27 +2115,14 @@ export class ShipStructure3D {
     this.ceilingMat.dispose();
     this.blackCapMat.dispose();
     this.hitProxyMat.dispose();
+    this.matVertexSolid.dispose();
     this.doorLeafMaterials.normal.dispose();
     this.doorLeafMaterials.locked.dispose();
     this.doorLeafMaterials.watertight.dispose();
     this.doorTopCapMaterials.normal.dispose();
     this.doorTopCapMaterials.locked.dispose();
     this.doorTopCapMaterials.watertight.dispose();
-    this.doorJambMat.dispose();
-    this.doorLintelMat.dispose();
     this.doorTransomMat.dispose();
-    this.doorBraceMat.dispose();
-    this.doorThresholdMat.dispose();
-    this.steelLightMat.dispose();
-    this.crimsonMat.dispose();
-    this.brassMat.dispose();
-    this.cyanTrimMat.dispose();
-    this.splinterWoodMat.dispose();
-    this.shaftDarkMat.dispose();
-    this.shaftFloorMat.dispose();
-    this.stairStepMat.dispose();
-    this.stairRiserMat.dispose();
-    this.stairRailMat.dispose();
     this.deck3HullMat.dispose();
     this.deck3RailMat.dispose();
   }

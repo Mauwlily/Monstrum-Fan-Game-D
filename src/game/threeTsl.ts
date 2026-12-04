@@ -345,6 +345,9 @@ export interface ShipWorldMaterialBundle {
   uEmissive: ColorUniform;
   uEmissiveStrength: FloatUniform;
   uOpacity: FloatUniform;
+  uRoughness: FloatUniform;
+  uMetalness: FloatUniform;
+  uNormalStrength: FloatUniform;
 }
 
 export function createShipWorldMaterial(
@@ -375,9 +378,9 @@ export function createShipWorldMaterial(
   const uEmissive = uniform(new THREE.Color(emissiveColor));
   const uEmissiveStrength = uniform(emissiveStrength);
   const uOpacity = uniform(opacity);
-  const baseRough = float(THREE.MathUtils.clamp(roughness, 0.08, 0.98));
-  const baseMetal = float(THREE.MathUtils.clamp(metalness, 0.0, 1.0));
-  const uNormalStrength = float(normalStrength);
+  const uRoughness = uniform(THREE.MathUtils.clamp(roughness, 0.08, 0.98));
+  const uMetalness = uniform(THREE.MathUtils.clamp(metalness, 0.0, 1.0));
+  const uNormalStrength = uniform(normalStrength);
   const ev = getEvaluator(shipUniforms);
 
   const colorNodeFn = Fn(() => {
@@ -405,9 +408,9 @@ export function createShipWorldMaterial(
 
     const effRoughness = (surfSample
       ? saturate(surfSample.b.add(grainNoise.mul(0.035)))
-      : saturate(baseRough.add(grainNoise.mul(0.045)))
+      : saturate(uRoughness.add(grainNoise.mul(0.045)))
     ).clamp(0.08, 0.98);
-    const effMetalness = (surfSample ? surfSample.a : baseMetal).clamp(0.0, 1.0);
+    const effMetalness = (surfSample ? surfSample.a : uMetalness).clamp(0.0, 1.0);
 
     // Build exact tangent frame (T along +U, B along +V, N = n3) for micro-relief shading ONLY
     // while keeping flat `n3` for testPos / AO / backface skip so #000000 edges stay razor-locked.
@@ -770,6 +773,9 @@ export function createShipWorldMaterial(
     uEmissive,
     uEmissiveStrength,
     uOpacity,
+    uRoughness,
+    uMetalness,
+    uNormalStrength,
   };
 }
 
@@ -782,6 +788,7 @@ export interface ShadedCharacterMaterialOptions {
   metalness?: number;
   emissiveColor?: number;
   emissiveStrength?: number;
+  vertexColors?: boolean;
   side?: THREE.Side;
   transparent?: boolean;
   opacity?: number;
@@ -807,6 +814,7 @@ export function createShadedCharacterMaterial(
       metalness: opts.metalness ?? 0.25,
       emissiveColor: opts.emissiveColor ?? 0x000000,
       emissiveStrength: opts.emissiveStrength ?? 0,
+      vertexColors: opts.vertexColors ?? false,
       side: opts.side ?? THREE.FrontSide,
       transparent: opts.transparent ?? false,
       opacity: opts.opacity ?? 1,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Backpack, BookOpen, Bug, Flashlight, PackageMinus, Pause, Volume2, VolumeX } from 'lucide-react';
+import { Activity, AlertTriangle, Backpack, BookOpen, Bug, Flashlight, PackageMinus, Pause, Volume2, VolumeX } from 'lucide-react';
 import { getRoomGuidanceLabel } from '../game/renderer';
 import { getDeckLabel, HudSnapshot, ITEM_CATALOG } from '../game/types';
 
@@ -8,8 +8,13 @@ interface GameHudProps {
   muted: boolean;
   showDebugButton: boolean;
   debugOpen: boolean;
+  profilerRecording: boolean;
+  profilerRemainingSec: number;
+  hasProfilerReport: boolean;
   onToggleMute: () => void;
   onToggleDebug: () => void;
+  onToggleProfiling: () => void;
+  onOpenProfilerReport: () => void;
   onToggleJournal: () => void;
   onPause: () => void;
   onSelectSlot: (idx: number) => void;
@@ -28,8 +33,13 @@ export const GameHud: React.FC<GameHudProps> = ({
   muted,
   showDebugButton,
   debugOpen,
+  profilerRecording,
+  profilerRemainingSec,
+  hasProfilerReport,
   onToggleMute,
   onToggleDebug,
+  onToggleProfiling,
+  onOpenProfilerReport,
   onToggleJournal,
   onPause,
   onSelectSlot,
@@ -141,8 +151,43 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         </div>
 
-        {/* Top-Right: Debug (when unlocked), Audio & Pause */}
+        {/* Top-Right: Profiler [F8], Debug (when unlocked), Audio & Pause */}
         <div data-hud-panel="top-right" className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {hasProfilerReport && !profilerRecording && (
+            <button
+              type="button"
+              data-testid="hud-profile-report-btn"
+              onClick={onOpenProfilerReport}
+              title="View & copy last performance profile"
+              className="flex h-8 sm:h-9 items-center gap-1.5 rounded-md border border-amber-500/50 bg-[#090d14]/92 px-2 sm:px-2.5 text-[11px] sm:text-xs font-medium text-amber-200 transition-colors hover:border-amber-400 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Report</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="hud-profile-btn"
+            onClick={onToggleProfiling}
+            title={
+              profilerRecording
+                ? 'Stop profiling early and view report [F8]'
+                : 'Record 15s frame & interaction profile [F8]'
+            }
+            className={`flex h-8 sm:h-9 items-center gap-1.5 rounded-md border px-2 sm:px-3 text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              profilerRecording
+                ? 'border-rose-500/80 bg-rose-950/85 text-rose-200'
+                : 'border-slate-800 bg-[#090d14]/88 text-slate-300 hover:border-amber-500/60 hover:text-white'
+            }`}
+          >
+            {profilerRecording ? (
+              <span className="h-2 w-2 rounded-full bg-rose-400 animate-pulse" />
+            ) : (
+              <Activity className="h-3.5 w-3.5 text-amber-400" />
+            )}
+            <span className="font-mono-num">
+              {profilerRecording ? `REC ${Math.ceil(profilerRemainingSec)}s` : 'Profile 15s'}
+            </span>
+          </button>
           {showDebugButton && (
             <button
               type="button"

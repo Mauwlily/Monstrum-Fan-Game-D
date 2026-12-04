@@ -1,6 +1,8 @@
 import * as THREE from 'three/webgpu';
 import { MonstrumGameEngine } from './engine';
 import { isTileWalkable } from './mapGen';
+import { createTopDownCull2D, isSphereInViewCull2D, ViewCull2D } from './threeCull';
+import { mergeGeometries, MergeGeometryPart } from './threeGeometryMerge';
 import { Item3DLibrary } from './threeItems';
 import {
   createShadedCharacterMaterial,
@@ -23,6 +25,27 @@ import {
   ShipProp,
   SteamPipe,
 } from './types';
+
+const OBJ_COLORS = {
+  steelDark: 0x1e293b,
+  steelMid: 0x334155,
+  steelLight: 0x94a3b8,
+  oliveSteel: 0x4b5548,
+  redPaint: 0x991b1b,
+  redDark: 0x7f1d1d,
+  wood: 0x6b4c32,
+  woodDark: 0x453120,
+  brass: 0xd97706,
+  copper: 0xb45309,
+  amber: 0xf59e0b,
+  cyan: 0x38bdf8,
+  teal: 0x0f766e,
+  navy: 0x1e3a5f,
+  parchment: 0xe7dcc2,
+  cavityDark: 0x090d14,
+  mattress: 0x264166,
+  whiteCloth: 0xcbd5e1,
+} as const;
 
 function makeBox(w: number, d: number, h: number, centerZ = false): THREE.BoxGeometry {
   const g = new THREE.BoxGeometry(w, d, h);
@@ -197,6 +220,7 @@ export class ShipObjects3D {
   private flareEmberBundle: ShipWorldMaterialBundle;
 
   // Shared PBR-style TSL materials
+  private matVertexSolid: ShadedCharacterMaterialBundle;
   private matSteelDark: ShadedCharacterMaterialBundle;
   private matSteelMid: ShadedCharacterMaterialBundle;
   private matSteelLight: ShadedCharacterMaterialBundle;
@@ -255,6 +279,13 @@ export class ShipObjects3D {
       this.sharedMaterials.push(b);
       return b;
     };
+
+    this.matVertexSolid = regMat({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.56,
+      metalness: 0.42,
+    });
 
     this.matSteelDark = regMat({ color: 0x1e293b, roughness: 0.62, metalness: 0.58 });
     this.matSteelMid = regMat({ color: 0x334155, roughness: 0.52, metalness: 0.64 });
@@ -496,7 +527,7 @@ export class ShipObjects3D {
   private setRenderOrderRecursive(obj: THREE.Object3D, order: number): void {
     obj.traverse((child) => {
       child.renderOrder = order;
-      child.frustumCulled = false;
+      child.frustumCulled = true;
     });
   }
 
@@ -505,152 +536,196 @@ export class ShipObjects3D {
     const itemRingGeom = this.g(new THREE.RingGeometry(6.8, 9.2, 20));
     const itemHitGeom = this.g(makeBox(16, 16, 16, true));
 
+    // Pre-build and cache 1 merged geometry set per ContainerType (reused across all ~300 containers)
+    interface CachedContainerGeoms {
+      bodyGeom: THREE.BufferGeometry;
+      movingGeom?: THREE.BufferGeometry;
+      doorLeftGeom?: THREE.BufferGeometry;
+      doorRightGeom?: THREE.BufferGeometry;
+      hitGeom: THREE.BufferGeometry;
+      itemMountPos: [number, number, number];
+      movingPivot?: [number, number, number];
+    }
+    const cache = new Map<ContainerType, CachedContainerGeoms>();
+
+    const getContainerGeoms = (type: ContainerType): CachedContainerGeoms => {
+      const existing = cache.get(type);
+      if (existing) return existing;
+
+      let entry: CachedContainerGeoms;
+      if (type === 'DRAWER') {
+        const bodyGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(22, 24, 19), color: OBJ_COLORS.oliveSteel, position: [-2, 0, 0] },
+              { geom: makeBox(23, 25, 2.2), color: OBJ_COLORS.steelDark, position: [-2, 0, 18.6] },
+              { geom: makeBox(17, 19, 6.2), color: OBJ_COLORS.cavityDark, position: [-1.5, 0, 12.2] },
+              { geom: makeBox(22, 2.2, 19), color: OBJ_COLORS.steelDark, position: [-2, -11.4, 0] },
+              { geom: makeBox(22, 2.2, 19), color: OBJ_COLORS.steelDark, position: [-2, 11.4, 0] },
+              { geom: makeBox(1.6, 20.2, 4.8), color: OBJ_COLORS.steelDark, position: [9.2, 0, 6.4] },
+              { geom: makeBox(1.6, 20.2, 4.8), color: OBJ_COLORS.steelDark, position: [9.2, 0, 1.0] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        const movingGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(19, 19, 1.4), color: OBJ_COLORS.steelMid, position: [0, 0, 12.6] },
+              { geom: makeBox(18, 1.5, 4.4), color: OBJ_COLORS.steelMid, position: [0, -8.8, 12.8] },
+              { geom: makeBox(18, 1.5, 4.4), color: OBJ_COLORS.steelMid, position: [0, 8.8, 12.8] },
+              { geom: makeBox(2.2, 20.5, 5.8), color: OBJ_COLORS.steelLight, position: [9.4, 0, 12.2] },
+              { geom: makeBox(1.8, 8.5, 1.8), color: OBJ_COLORS.brass, position: [11.1, 0, 14.2] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        entry = {
+          bodyGeom,
+          movingGeom,
+          hitGeom: this.g(makeBox(28, 26, 21)),
+          itemMountPos: [1.5, 0, 14.1],
+        };
+      } else if (type === 'TOOLBOX') {
+        const bodyGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(17, 23, 9.5), color: OBJ_COLORS.redPaint },
+              { geom: makeBox(18, 24, 1.4), color: OBJ_COLORS.steelDark, position: [0, 0, 9.2] },
+              { geom: makeBox(14.5, 20.5, 2.2), color: OBJ_COLORS.cavityDark, position: [0, 0, 8.0] },
+              { geom: makeBox(1.8, 5.0, 2.4), color: OBJ_COLORS.steelLight, position: [9.0, 0, 7.6] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        const movingGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(17.5, 23.5, 4.2), color: OBJ_COLORS.redPaint, position: [8.5, 0, 0] },
+              { geom: makeBox(2.2, 10.5, 2.4), color: OBJ_COLORS.steelLight, position: [8.5, 0, 4.2] },
+              { geom: makeBox(1.8, 4.2, 1.8), color: OBJ_COLORS.brass, position: [17.2, 0, 0.2] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        entry = {
+          bodyGeom,
+          movingGeom,
+          hitGeom: this.g(makeBox(23, 26, 16)),
+          itemMountPos: [0.8, 0, 10.2],
+          movingPivot: [-8.5, 0, 10.2],
+        };
+      } else if (type === 'CABINET') {
+        const bodyGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(14, 24, 25), color: OBJ_COLORS.steelMid, position: [-4, 0, 0] },
+              { geom: makeBox(20, 2.2, 25), color: OBJ_COLORS.steelMid, position: [-1, -11, 0] },
+              { geom: makeBox(20, 2.2, 25), color: OBJ_COLORS.steelMid, position: [-1, 11, 0] },
+              { geom: makeBox(21, 24.4, 2.2), color: OBJ_COLORS.steelDark, position: [-1, 0, 23.4] },
+              { geom: makeBox(17.5, 20.5, 1.6), color: OBJ_COLORS.steelLight, position: [-0.5, 0, 13.5] },
+              { geom: makeBox(10, 19.5, 21), color: OBJ_COLORS.cavityDark, position: [-2.5, 0, 1.5] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        const doorLeftGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(1.8, 10.2, 21.5), color: OBJ_COLORS.steelMid, position: [0, 5.1, 0] },
+              { geom: makeBox(1.5, 1.4, 4.5), color: OBJ_COLORS.brass, position: [1.2, 8.8, 9.5] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        const doorRightGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(1.8, 10.2, 21.5), color: OBJ_COLORS.steelMid, position: [0, -5.1, 0] },
+              { geom: makeBox(1.5, 1.4, 4.5), color: OBJ_COLORS.brass, position: [1.2, -8.8, 9.5] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        entry = {
+          bodyGeom,
+          doorLeftGeom,
+          doorRightGeom,
+          hitGeom: this.g(makeBox(24, 26, 26)),
+          itemMountPos: [1.2, 0, 15.2],
+        };
+      } else {
+        const bodyGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(17, 6.2, 18.5), color: OBJ_COLORS.steelDark, position: [0, -10.5, 0] },
+              { geom: makeBox(17, 6.2, 18.5), color: OBJ_COLORS.steelDark, position: [0, 10.5, 0] },
+              { geom: makeBox(2.2, 26, 18), color: OBJ_COLORS.steelDark, position: [-7.4, 0, 0] },
+              { geom: makeBox(19, 28, 2.2), color: OBJ_COLORS.wood, position: [0, 0, 18.5] },
+              { geom: makeBox(11, 16, 0.7), color: OBJ_COLORS.navy, position: [0.5, -1.5, 20.6] },
+              { geom: makeCyl(2.4, 2.8, 2.5, 10), color: OBJ_COLORS.brass, position: [-4.5, 8.8, 20.6] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        const movingGeom = this.g(
+          mergeGeometries(
+            [
+              { geom: makeBox(14, 13.5, 1.2), color: OBJ_COLORS.woodDark, position: [0, 0, 12.2] },
+              { geom: makeBox(2.0, 14.5, 5.2), color: OBJ_COLORS.wood, position: [7.5, 0, 11.8] },
+              { geom: makeBox(1.5, 4.6, 1.4), color: OBJ_COLORS.brass, position: [9.0, 0, 14.0] },
+            ],
+            { vertexColors: true, disposeInputs: true }
+          )
+        );
+        entry = {
+          bodyGeom,
+          movingGeom,
+          hitGeom: this.g(makeBox(24, 30, 22)),
+          itemMountPos: [1.0, 0, 13.4],
+        };
+      }
+
+      cache.set(type, entry);
+      return entry;
+    };
+
     for (const c of this.map.containers) {
       const deck = this.map.deckGrid[c.ty]?.[c.tx] ?? 'DECK_2';
       const root = new THREE.Group();
       root.position.set(c.x, -c.y, 0);
       root.rotation.z = -c.angle;
 
+      const geoms = getContainerGeoms(c.type);
+      const bodyMesh = new THREE.Mesh(geoms.bodyGeom, this.matVertexSolid.material);
+      root.add(bodyMesh);
+
       const movingPart = new THREE.Group();
       const itemMount = new THREE.Group();
       let doorLeft: THREE.Group | undefined;
       let doorRight: THREE.Group | undefined;
-      let hitW = 28;
-      let hitD = 26;
-      let hitH = 22;
 
-      if (c.type === 'DRAWER') {
-        // Heavy industrial 3-drawer steel unit (replaces Supply Crate)
-        const housing = new THREE.Mesh(this.g(makeBox(22, 24, 19)), this.matOliveSteel.material);
-        housing.position.set(-2, 0, 0);
-        const topRim = new THREE.Mesh(this.g(makeBox(23, 25, 2.2)), this.matSteelDark.material);
-        topRim.position.set(-2, 0, 18.6);
-        const wellBack = new THREE.Mesh(this.g(makeBox(17, 19, 6.2)), this.matCavityDark.material);
-        wellBack.position.set(-1.5, 0, 12.2);
-        const sideRailL = new THREE.Mesh(this.g(makeBox(22, 2.2, 19)), this.matSteelDark.material);
-        sideRailL.position.set(-2, -11.4, 0);
-        const sideRailR = new THREE.Mesh(this.g(makeBox(22, 2.2, 19)), this.matSteelDark.material);
-        sideRailR.position.set(-2, 11.4, 0);
-        root.add(housing, topRim, wellBack, sideRailL, sideRailR);
-
-        // Sliding top drawer tray
-        const trayFloor = new THREE.Mesh(this.g(makeBox(19, 19, 1.4)), this.matSteelMid.material);
-        trayFloor.position.set(0, 0, 12.6);
-        const trayWallL = new THREE.Mesh(this.g(makeBox(18, 1.5, 4.4)), this.matSteelMid.material);
-        trayWallL.position.set(0, -8.8, 12.8);
-        const trayWallR = new THREE.Mesh(this.g(makeBox(18, 1.5, 4.4)), this.matSteelMid.material);
-        trayWallR.position.set(0, 8.8, 12.8);
-        const trayFront = new THREE.Mesh(this.g(makeBox(2.2, 20.5, 5.8)), this.matSteelLight.material);
-        trayFront.position.set(9.4, 0, 12.2);
-        const handle = new THREE.Mesh(this.g(makeBox(1.8, 8.5, 1.8)), this.matBrass.material);
-        handle.position.set(11.1, 0, 14.2);
-        // Lower closed drawer fronts for visual richness
-        const lowFront1 = new THREE.Mesh(this.g(makeBox(1.6, 20.2, 4.8)), this.matSteelDark.material);
-        lowFront1.position.set(9.2, 0, 6.4);
-        const lowFront2 = new THREE.Mesh(this.g(makeBox(1.6, 20.2, 4.8)), this.matSteelDark.material);
-        lowFront2.position.set(9.2, 0, 1.0);
-        root.add(lowFront1, lowFront2);
-
-        movingPart.add(trayFloor, trayWallL, trayWallR, trayFront, handle);
-        itemMount.position.set(1.5, 0, 14.1);
-        movingPart.add(itemMount);
-        root.add(movingPart);
-        hitW = 28;
-        hitD = 26;
-        hitH = 21;
-      } else if (c.type === 'TOOLBOX') {
-        // Cantilevered crimson steel toolbox with hinged lid
-        const base = new THREE.Mesh(this.g(makeBox(17, 23, 9.5)), this.matRedPaint.material);
-        const rim = new THREE.Mesh(this.g(makeBox(18, 24, 1.4)), this.matSteelDark.material);
-        rim.position.set(0, 0, 9.2);
-        const innerWell = new THREE.Mesh(this.g(makeBox(14.5, 20.5, 2.2)), this.matCavityDark.material);
-        innerWell.position.set(0, 0, 8.0);
-        const latch = new THREE.Mesh(this.g(makeBox(1.8, 5.0, 2.4)), this.matSteelLight.material);
-        latch.position.set(9.0, 0, 7.6);
-        root.add(base, rim, innerWell, latch);
-
-        // Hinged lid pivots around rear (-X = -8.5, z = 10.2)
-        movingPart.position.set(-8.5, 0, 10.2);
-        const lidShell = new THREE.Mesh(this.g(makeBox(17.5, 23.5, 4.2)), this.matRedPaint.material);
-        lidShell.position.set(8.5, 0, 0);
-        const handleBar = new THREE.Mesh(this.g(makeBox(2.2, 10.5, 2.4)), this.matSteelLight.material);
-        handleBar.position.set(8.5, 0, 4.2);
-        const clasp = new THREE.Mesh(this.g(makeBox(1.8, 4.2, 1.8)), this.matBrass.material);
-        clasp.position.set(17.2, 0, 0.2);
-        movingPart.add(lidShell, handleBar, clasp);
-
-        itemMount.position.set(0.8, 0, 10.2);
-        root.add(movingPart, itemMount);
-        hitW = 23;
-        hitD = 26;
-        hitH = 16;
-      } else if (c.type === 'CABINET') {
-        // Tall industrial steel storage cabinet with twin hinged doors
-        const back = new THREE.Mesh(this.g(makeBox(14, 24, 25)), this.matSteelMid.material);
-        back.position.set(-4, 0, 0);
-        const sideL = new THREE.Mesh(this.g(makeBox(20, 2.2, 25)), this.matSteelMid.material);
-        sideL.position.set(-1, -11, 0);
-        const sideR = new THREE.Mesh(this.g(makeBox(20, 2.2, 25)), this.matSteelMid.material);
-        sideR.position.set(-1, 11, 0);
-        const top = new THREE.Mesh(this.g(makeBox(21, 24.4, 2.2)), this.matSteelDark.material);
-        top.position.set(-1, 0, 23.4);
-        const shelf = new THREE.Mesh(this.g(makeBox(17.5, 20.5, 1.6)), this.matSteelLight.material);
-        shelf.position.set(-0.5, 0, 13.5);
-        const interiorDark = new THREE.Mesh(this.g(makeBox(10, 19.5, 21)), this.matCavityDark.material);
-        interiorDark.position.set(-2.5, 0, 1.5);
-        root.add(back, sideL, sideR, top, shelf, interiorDark);
-
+      if (c.type === 'CABINET') {
         doorLeft = new THREE.Group();
         doorLeft.position.set(8.8, -10.4, 1.5);
-        const leafL = new THREE.Mesh(this.g(makeBox(1.8, 10.2, 21.5)), this.matSteelMid.material);
-        leafL.position.set(0, 5.1, 0);
-        const handleL = new THREE.Mesh(this.g(makeBox(1.5, 1.4, 4.5)), this.matBrass.material);
-        handleL.position.set(1.2, 8.8, 9.5);
-        doorLeft.add(leafL, handleL);
+        doorLeft.add(new THREE.Mesh(geoms.doorLeftGeom!, this.matVertexSolid.material));
 
         doorRight = new THREE.Group();
         doorRight.position.set(8.8, 10.4, 1.5);
-        const leafR = new THREE.Mesh(this.g(makeBox(1.8, 10.2, 21.5)), this.matSteelMid.material);
-        leafR.position.set(0, -5.1, 0);
-        const handleR = new THREE.Mesh(this.g(makeBox(1.5, 1.4, 4.5)), this.matBrass.material);
-        handleR.position.set(1.2, -8.8, 9.5);
-        doorRight.add(leafR, handleR);
+        doorRight.add(new THREE.Mesh(geoms.doorRightGeom!, this.matVertexSolid.material));
 
-        itemMount.position.set(1.2, 0, 15.2);
+        itemMount.position.set(...geoms.itemMountPos);
         root.add(doorLeft, doorRight, itemMount);
-        hitW = 24;
-        hitD = 26;
-        hitH = 26;
+      } else if (c.type === 'TOOLBOX') {
+        movingPart.position.set(...geoms.movingPivot!);
+        movingPart.add(new THREE.Mesh(geoms.movingGeom!, this.matVertexSolid.material));
+        itemMount.position.set(...geoms.itemMountPos);
+        root.add(movingPart, itemMount);
       } else {
-        // DESK: Captain/bridge officer steel & mahogany desk with sliding front drawer
-        const legL = new THREE.Mesh(this.g(makeBox(17, 6.2, 18.5)), this.matSteelDark.material);
-        legL.position.set(0, -10.5, 0);
-        const legR = new THREE.Mesh(this.g(makeBox(17, 6.2, 18.5)), this.matSteelDark.material);
-        legR.position.set(0, 10.5, 0);
-        const backPanel = new THREE.Mesh(this.g(makeBox(2.2, 26, 18)), this.matSteelDark.material);
-        backPanel.position.set(-7.4, 0, 0);
-        const desktop = new THREE.Mesh(this.g(makeBox(19, 28, 2.2)), this.matWood.material);
-        desktop.position.set(0, 0, 18.5);
-        const blotter = new THREE.Mesh(this.g(makeBox(11, 16, 0.7)), this.matNavy.material);
-        blotter.position.set(0.5, -1.5, 20.6);
-        const lampBase = new THREE.Mesh(this.g(makeCyl(2.4, 2.8, 2.5, 10)), this.matBrass.material);
-        lampBase.position.set(-4.5, 8.8, 20.6);
-        root.add(legL, legR, backPanel, desktop, blotter, lampBase);
-
-        const dFloor = new THREE.Mesh(this.g(makeBox(14, 13.5, 1.2)), this.matWoodDark.material);
-        dFloor.position.set(0, 0, 12.2);
-        const dFront = new THREE.Mesh(this.g(makeBox(2.0, 14.5, 5.2)), this.matWood.material);
-        dFront.position.set(7.5, 0, 11.8);
-        const dPull = new THREE.Mesh(this.g(makeBox(1.5, 4.6, 1.4)), this.matBrass.material);
-        dPull.position.set(9.0, 0, 14.0);
-        movingPart.add(dFloor, dFront, dPull);
-
-        itemMount.position.set(1.0, 0, 13.4);
+        movingPart.add(new THREE.Mesh(geoms.movingGeom!, this.matVertexSolid.material));
+        itemMount.position.set(...geoms.itemMountPos);
         movingPart.add(itemMount);
         root.add(movingPart);
-        hitW = 24;
-        hitD = 30;
-        hitH = 22;
       }
 
       // Mount initial 3D item if present
@@ -661,11 +736,9 @@ export class ShipObjects3D {
       }
 
       const ownerKey = `CONTAINER:${c.id}`;
-      const containerHitMesh = new THREE.Mesh(
-        this.g(makeBox(hitW, hitD, hitH)),
-        this.hitProxyMat
-      );
+      const containerHitMesh = new THREE.Mesh(geoms.hitGeom, this.hitProxyMat);
       containerHitMesh.position.set(1.5, 0, 0);
+      containerHitMesh.layers.set(1);
       containerHitMesh.userData = {
         pickKind: 'CONTAINER',
         targetId: c.id,
@@ -676,6 +749,7 @@ export class ShipObjects3D {
 
       const itemHitMesh = new THREE.Mesh(itemHitGeom, this.hitProxyMat);
       itemHitMesh.position.set(0, 0, 3);
+      itemHitMesh.layers.set(1);
       itemHitMesh.userData = {
         pickKind: 'CONTAINER_ITEM',
         targetId: c.id,
@@ -737,6 +811,63 @@ export class ShipObjects3D {
   }
 
   private buildHidingSpots(): void {
+    const lockerBodyGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(20, 24, 41), color: OBJ_COLORS.navy, position: [-2, 0, 0] },
+          { geom: makeBox(21.5, 25.5, 2.2), color: OBJ_COLORS.steelDark, position: [-2, 0, 40.5] },
+          { geom: makeBox(14, 19, 37), color: OBJ_COLORS.cavityDark, position: [-2.5, 0, 1.5] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const lockerDoorLeafGeom = this.g(makeBox(2.2, 21.0, 38));
+    lockerDoorLeafGeom.translate(0, 10.5, 0);
+    const lockerDoorTrimGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(2.6, 13.0, 1.6), color: OBJ_COLORS.steelDark, position: [0.3, 10.5, 30] },
+          { geom: makeBox(2.6, 13.0, 1.6), color: OBJ_COLORS.steelDark, position: [0.3, 10.5, 26] },
+          { geom: makeBox(1.8, 2.2, 4.5), color: OBJ_COLORS.brass, position: [1.2, 18.5, 17] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+
+    const deskBodyGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(2.4, 28, 22), color: OBJ_COLORS.steelDark, position: [-8.5, 0, 0] },
+          { geom: makeBox(21, 30, 2.8), color: OBJ_COLORS.wood, position: [0, 0, 23] },
+          { geom: makeBox(12, 18, 0.8), color: OBJ_COLORS.navy, position: [0.5, 0, 25.8] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const deskStatusGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(19, 5.2, 23), position: [0, -12, 0] },
+          { geom: makeBox(19, 5.2, 23), position: [0, 12, 0] },
+          { geom: makeBox(2, 18, 1.8), position: [9.8, 0, 22.8] },
+        ],
+        { vertexColors: false, disposeInputs: true }
+      )
+    );
+
+    const crateBodyGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(25, 25, 29), color: OBJ_COLORS.wood },
+          { geom: makeBox(26.5, 26.5, 2.5), color: OBJ_COLORS.woodDark, position: [0, 0, 27.5] },
+          { geom: makeBox(26.5, 26.5, 2.5), color: OBJ_COLORS.woodDark },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const crateHatchGeom = this.g(makeBox(2.2, 16, 22));
+    crateHatchGeom.translate(12.2, 0, 3);
+
     for (const s of this.map.hidingSpots) {
       const root = new THREE.Group();
       root.position.set(s.x, -s.y, 0);
@@ -755,59 +886,33 @@ export class ShipObjects3D {
       const matTargets: THREE.Mesh[] = [];
 
       if (s.type === 'LOCKER') {
-        const body = new THREE.Mesh(this.g(makeBox(20, 24, 41)), this.matNavy.material);
-        body.position.set(-2, 0, 0);
-        const topCap = new THREE.Mesh(this.g(makeBox(21.5, 25.5, 2.2)), this.matSteelDark.material);
-        topCap.position.set(-2, 0, 40.5);
-        const inner = new THREE.Mesh(this.g(makeBox(14, 19, 37)), this.matCavityDark.material);
-        inner.position.set(-2.5, 0, 1.5);
-        root.add(body, topCap, inner);
+        root.add(new THREE.Mesh(lockerBodyGeom, this.matVertexSolid.material));
 
         doorPivot = new THREE.Group();
         doorPivot.position.set(7.6, -10.5, 1.8);
-        const doorLeaf = new THREE.Mesh(this.g(makeBox(2.2, 21.0, 38)), defaultMat);
-        doorLeaf.position.set(0, 10.5, 0);
+        const doorLeaf = new THREE.Mesh(lockerDoorLeafGeom, defaultMat);
         lockerDoorLeaf = doorLeaf;
         matTargets.push(doorLeaf);
-        const vent1 = new THREE.Mesh(this.g(makeBox(2.6, 13.0, 1.6)), this.matSteelDark.material);
-        vent1.position.set(0.3, 10.5, 30);
-        const vent2 = new THREE.Mesh(this.g(makeBox(2.6, 13.0, 1.6)), this.matSteelDark.material);
-        vent2.position.set(0.3, 10.5, 26);
-        const latch = new THREE.Mesh(this.g(makeBox(1.8, 2.2, 4.5)), this.matBrass.material);
-        latch.position.set(1.2, 18.5, 17);
-        doorPivot.add(doorLeaf, vent1, vent2, latch);
+        const doorTrim = new THREE.Mesh(lockerDoorTrimGeom, this.matVertexSolid.material);
+        doorPivot.add(doorLeaf, doorTrim);
         root.add(doorPivot);
       } else if (s.type === 'UNDER_DESK') {
-        const legL = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), defaultMat);
-        legL.position.set(0, -12, 0);
-        const legR = new THREE.Mesh(this.g(makeBox(19, 5.2, 23)), defaultMat);
-        legR.position.set(0, 12, 0);
-        const back = new THREE.Mesh(this.g(makeBox(2.4, 28, 22)), this.matSteelDark.material);
-        back.position.set(-8.5, 0, 0);
-        const top = new THREE.Mesh(this.g(makeBox(21, 30, 2.8)), this.matWood.material);
-        top.position.set(0, 0, 23);
-        const blotter = new THREE.Mesh(this.g(makeBox(12, 18, 0.8)), this.matNavy.material);
-        blotter.position.set(0.5, 0, 25.8);
-        const statusTrim = new THREE.Mesh(this.g(makeBox(2, 18, 1.8)), defaultMat);
-        statusTrim.position.set(9.8, 0, 22.8);
-        statusLightMesh = statusTrim;
-        matTargets.push(legL, legR, statusTrim);
-        root.add(legL, legR, back, top, blotter, statusTrim);
+        const body = new THREE.Mesh(deskBodyGeom, this.matVertexSolid.material);
+        const statusParts = new THREE.Mesh(deskStatusGeom, defaultMat);
+        statusLightMesh = statusParts;
+        matTargets.push(statusParts);
+        root.add(body, statusParts);
       } else {
-        // CARGO_CRATE hiding spot
-        const shell = new THREE.Mesh(this.g(makeBox(25, 25, 29)), this.matWood.material);
-        const trimT = new THREE.Mesh(this.g(makeBox(26.5, 26.5, 2.5)), this.matWoodDark.material);
-        trimT.position.set(0, 0, 27.5);
-        const trimB = new THREE.Mesh(this.g(makeBox(26.5, 26.5, 2.5)), this.matWoodDark.material);
-        const hatch = new THREE.Mesh(this.g(makeBox(2.2, 16, 22)), defaultMat);
-        hatch.position.set(12.2, 0, 3);
+        const body = new THREE.Mesh(crateBodyGeom, this.matVertexSolid.material);
+        const hatch = new THREE.Mesh(crateHatchGeom, defaultMat);
         statusLightMesh = hatch;
         matTargets.push(hatch);
-        root.add(shell, trimT, trimB, hatch);
+        root.add(body, hatch);
       }
 
       const ownerKey = `HIDING:${s.id}`;
       const hitMesh = new THREE.Mesh(this.hidingHitGeom, this.hitProxyMat);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'HIDING',
         targetId: s.id,
@@ -844,38 +949,51 @@ export class ShipObjects3D {
   }
 
   private buildPaperMaps(): void {
+    const standBaseGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(16, 22, 2.5), color: OBJ_COLORS.steelDark },
+          { geom: makeBox(5.5, 7.5, 22), color: OBJ_COLORS.steelMid, position: [-1.5, 0, 2] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const boardGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(18, 24, 1.8), color: OBJ_COLORS.steelMid },
+          { geom: makeBox(15, 20.5, 0.7), color: OBJ_COLORS.parchment, position: [0, 0, 1.8] },
+          { geom: makeBox(2.0, 17, 0.8), color: OBJ_COLORS.navy, position: [-2, 0, 2.4] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const pinGeom = this.g(makeCyl(1.7, 1.7, 2.4, 10));
+
     for (const stand of this.map.paperMaps) {
       const facing = resolveTileWallFacing(this.map, stand.tx, stand.ty);
       const root = new THREE.Group();
       root.position.set(stand.x + facing.wallOffsetX * 0.45, -(stand.y + facing.wallOffsetY * 0.45), 0);
       root.rotation.z = -facing.angle;
 
-      const base = new THREE.Mesh(this.g(makeBox(16, 22, 2.5)), this.matSteelDark.material);
-      const post = new THREE.Mesh(this.g(makeBox(5.5, 7.5, 22)), this.matSteelMid.material);
-      post.position.set(-1.5, 0, 2);
+      const baseMesh = new THREE.Mesh(standBaseGeom, this.matVertexSolid.material);
 
       const topGroup = new THREE.Group();
       topGroup.position.set(0.5, 0, 24);
       topGroup.rotation.y = 0.28; // tilted toward reader
-      const tray = new THREE.Mesh(this.g(makeBox(18, 24, 1.8)), this.matSteelMid.material);
-      const sheet = new THREE.Mesh(this.g(makeBox(15, 20.5, 0.7)), this.matParchment.material);
-      sheet.position.set(0, 0, 1.8);
-      const bar = new THREE.Mesh(this.g(makeBox(2.0, 17, 0.8)), this.matNavy.material);
-      bar.position.set(-2, 0, 2.4);
-      const pinMesh = new THREE.Mesh(
-        this.g(makeCyl(1.7, 1.7, 2.4, 10)),
-        this.matRedPaint.material
-      );
+      const boardMesh = new THREE.Mesh(boardGeom, this.matVertexSolid.material);
+      const pinMesh = new THREE.Mesh(pinGeom, this.matRedPaint.material);
       pinMesh.position.set(1.5, -2.5, 2.4);
-      topGroup.add(tray, sheet, bar, pinMesh);
+      topGroup.add(boardMesh, pinMesh);
 
       const hitMesh = new THREE.Mesh(this.paperMapHitGeom, this.hitProxyMat);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'PAPER_MAP',
         targetId: stand.id,
         ownerKey: `PAPER_MAP:${stand.id}`,
       };
-      root.add(base, post, topGroup, hitMesh);
+      root.add(baseMesh, topGroup, hitMesh);
       root.visible = false;
       this.setRenderOrderRecursive(root, 6);
       hitMesh.renderOrder = 16;
@@ -885,44 +1003,51 @@ export class ShipObjects3D {
   }
 
   private buildFuseSockets(): void {
+    const panelGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeBox(8, 12, 16), color: OBJ_COLORS.steelDark },
+          { geom: makeBox(10.5, 20, 22), color: OBJ_COLORS.steelMid, position: [0, 0, 15] },
+          { geom: makeBox(2.2, 2.4, 14), color: OBJ_COLORS.copper, position: [4.5, -4.5, 19] },
+          { geom: makeBox(2.2, 2.4, 14), color: OBJ_COLORS.copper, position: [4.5, 4.5, 19] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const glassGeom = this.g(makeBox(1.2, 16, 17));
+    const cartridgeGeom = this.g(makeCyl(2.4, 2.4, 11, 10));
+    const ledGeom = this.g(makeBox(2.4, 3.6, 2.4));
+
     for (const fs of this.map.fuseSockets) {
       const facing = resolveTileWallFacing(this.map, fs.tx, fs.ty);
       const root = new THREE.Group();
       root.position.set(fs.x + facing.wallOffsetX * 0.85, -(fs.y + facing.wallOffsetY * 0.85), 0);
       root.rotation.z = -facing.angle;
 
-      const pedestal = new THREE.Mesh(this.g(makeBox(8, 12, 16)), this.matSteelDark.material);
-      const cabinet = new THREE.Mesh(this.g(makeBox(10.5, 20, 22)), this.matSteelMid.material);
-      cabinet.position.set(0, 0, 15);
-      const busL = new THREE.Mesh(this.g(makeBox(2.2, 2.4, 14)), this.matCopper.material);
-      busL.position.set(4.5, -4.5, 19);
-      const busR = new THREE.Mesh(this.g(makeBox(2.2, 2.4, 14)), this.matCopper.material);
-      busR.position.set(4.5, 4.5, 19);
-      const glass = new THREE.Mesh(this.g(makeBox(1.2, 16, 17)), this.matGlassPane.material);
+      const body = new THREE.Mesh(panelGeom, this.matVertexSolid.material);
+      const glass = new THREE.Mesh(glassGeom, this.matGlassPane.material);
       glass.position.set(5.6, 0, 17.5);
 
-      const cartridgeMesh = new THREE.Mesh(
-        this.g(makeCyl(2.4, 2.4, 11, 10)),
-        this.matFuseCartridge.material
-      );
+      const cartridgeMesh = new THREE.Mesh(cartridgeGeom, this.matFuseCartridge.material);
       cartridgeMesh.position.set(4.2, 0, 20.5);
       cartridgeMesh.visible = fs.hasFuse;
 
       const ledMesh = new THREE.Mesh(
-        this.g(makeBox(2.4, 3.6, 2.4)),
+        ledGeom,
         fs.hasFuse ? this.matFuseLedGreen.material : this.matFuseLedRedBright.material
       );
       ledMesh.position.set(4.8, 0, 35.5);
 
       const hitMesh = new THREE.Mesh(this.fuseHitGeom, this.hitProxyMat);
       hitMesh.position.set(1, 0, 0);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'FUSE_SOCKET',
         targetId: fs.id,
         ownerKey: `FUSE_SOCKET:${fs.id}`,
       };
 
-      root.add(pedestal, cabinet, busL, busR, glass, cartridgeMesh, ledMesh, hitMesh);
+      root.add(body, glass, cartridgeMesh, ledMesh, hitMesh);
       root.visible = false;
       this.setRenderOrderRecursive(root, 6);
       glass.renderOrder = 14;
@@ -941,6 +1066,19 @@ export class ShipObjects3D {
   }
 
   private buildLightSwitches(): void {
+    const housingGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeCyl(1.4, 1.4, 22, 8), color: OBJ_COLORS.steelDark, position: [-1.0, 0, 22] },
+          { geom: makeBox(6.5, 11, 14), color: OBJ_COLORS.steelMid, position: [0, 0, 19] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const leverGeom = this.g(makeBox(5.2, 2.6, 2.2));
+    const lockCoverGeom = this.g(makeBox(3.8, 9.6, 10.2));
+    const ledGeom = this.g(makeBox(2.2, 3.0, 2.0));
+
     for (const sw of this.map.lightSwitches) {
       const deck = this.map.deckGrid[sw.ty]?.[sw.tx] ?? 'DECK_2';
       const facing = resolveTileWallFacing(this.map, sw.tx, sw.ty);
@@ -948,33 +1086,31 @@ export class ShipObjects3D {
       root.position.set(sw.x + facing.wallOffsetX * 0.88, -(sw.y + facing.wallOffsetY * 0.88), 0);
       root.rotation.z = -facing.angle;
 
-      const conduit = new THREE.Mesh(this.g(makeCyl(1.4, 1.4, 22, 8)), this.matSteelDark.material);
-      conduit.position.set(-1.0, 0, 22);
-      const box = new THREE.Mesh(this.g(makeBox(6.5, 11, 14)), this.matSteelMid.material);
-      box.position.set(0, 0, 19);
+      const body = new THREE.Mesh(housingGeom, this.matVertexSolid.material);
 
       const paddleGroup = new THREE.Group();
       paddleGroup.position.set(3.4, 0, 26);
-      const lever = new THREE.Mesh(this.g(makeBox(5.2, 2.6, 2.2)), this.matBrass.material);
+      const lever = new THREE.Mesh(leverGeom, this.matBrass.material);
       lever.position.set(2.2, 0, 0);
       paddleGroup.add(lever);
 
-      const lockCover = new THREE.Mesh(this.g(makeBox(3.8, 9.6, 10.2)), this.matAmber.material);
+      const lockCover = new THREE.Mesh(lockCoverGeom, this.matAmber.material);
       lockCover.position.set(3.8, 0, 20.5);
       lockCover.visible = false;
 
-      const ledMesh = new THREE.Mesh(this.g(makeBox(2.2, 3.0, 2.0)), this.matSwitchLedOff.material);
+      const ledMesh = new THREE.Mesh(ledGeom, this.matSwitchLedOff.material);
       ledMesh.position.set(2.8, 0, 32.8);
 
       const hitMesh = new THREE.Mesh(this.switchHitGeom, this.hitProxyMat);
       hitMesh.position.set(1, 0, 12);
+      hitMesh.layers.set(1);
       hitMesh.userData = {
         pickKind: 'LIGHT_SWITCH',
         targetId: sw.id,
         ownerKey: `LIGHT_SWITCH:${sw.id}`,
       };
 
-      root.add(conduit, box, paddleGroup, lockCover, ledMesh, hitMesh);
+      root.add(body, paddleGroup, lockCover, ledMesh, hitMesh);
       root.visible = false;
       this.setRenderOrderRecursive(root, 6);
       hitMesh.renderOrder = 16;
@@ -994,6 +1130,24 @@ export class ShipObjects3D {
 
   private buildSteamPipes(): void {
     const ts = this.map.tileSize;
+    const pipeBodyGeom = this.g(
+      mergeGeometries(
+        [
+          { geom: makeCyl(6.2, 6.2, 4.0, 12, true), color: OBJ_COLORS.steelDark, position: [1.2, 0, 22], rotation: [0, 0, Math.PI * 0.5] },
+          { geom: makeCyl(3.8, 4.4, 9.5, 12, true), color: OBJ_COLORS.copper, position: [5.5, 0, 22], rotation: [0, 0, Math.PI * 0.5] },
+          { geom: makeCyl(4.6, 4.6, 2.2, 12, true), color: OBJ_COLORS.brass, position: [9.8, 0, 22], rotation: [0, 0, Math.PI * 0.5] },
+        ],
+        { vertexColors: true, disposeInputs: true }
+      )
+    );
+    const gaugeGeom = this.g(makeCyl(3.4, 3.4, 2.2, 12));
+    const outerConeGeom = this.g(new THREE.ConeGeometry(13.5, 1, 14, 1, true));
+    outerConeGeom.translate(0, -0.5, 0);
+    outerConeGeom.rotateZ(Math.PI * 0.5);
+    const coreConeGeom = this.g(new THREE.ConeGeometry(7.2, 1, 12, 1, true));
+    coreConeGeom.translate(0, -0.5, 0);
+    coreConeGeom.rotateZ(Math.PI * 0.5);
+
     for (const pipe of this.map.steamPipes) {
       const wallCx = (pipe.wallTx + 0.5) * ts;
       const wallCy = (pipe.wallTy + 0.5) * ts;
@@ -1005,38 +1159,18 @@ export class ShipObjects3D {
       root.position.set(edgeX, -edgeY, 0);
       root.rotation.z = -angle;
 
-      const flange = new THREE.Mesh(this.g(makeCyl(6.2, 6.2, 4.0, 12, true)), this.matSteelDark.material);
-      flange.rotation.z = Math.PI * 0.5;
-      flange.position.set(1.2, 0, 22);
-      const barrel = new THREE.Mesh(this.g(makeCyl(3.8, 4.4, 9.5, 12, true)), this.matCopper.material);
-      barrel.rotation.z = Math.PI * 0.5;
-      barrel.position.set(5.5, 0, 22);
-      const collar = new THREE.Mesh(this.g(makeCyl(4.6, 4.6, 2.2, 12, true)), this.matBrass.material);
-      collar.rotation.z = Math.PI * 0.5;
-      collar.position.set(9.8, 0, 22);
-
-      const gaugeDial = new THREE.Mesh(
-        this.g(makeCyl(3.4, 3.4, 2.2, 12)),
-        this.matGaugeIdle.material
-      );
+      const body = new THREE.Mesh(pipeBodyGeom, this.matVertexSolid.material);
+      const gaugeDial = new THREE.Mesh(gaugeGeom, this.matGaugeIdle.material);
       gaugeDial.position.set(4.5, 0, 27);
 
       const plumeGroup = new THREE.Group();
       plumeGroup.position.set(10.5, 0, 22);
-      // Cone geometry points along +Y by default -> rotate Z -90 deg so base sits at nozzle (+X) & cone flares along +X
-      const outerConeGeom = this.g(new THREE.ConeGeometry(13.5, 1, 14, 1, true));
-      outerConeGeom.translate(0, -0.5, 0);
-      outerConeGeom.rotateZ(Math.PI * 0.5);
       const plumeOuter = new THREE.Mesh(outerConeGeom, this.steamOuterBundle.material);
-
-      const coreConeGeom = this.g(new THREE.ConeGeometry(7.2, 1, 12, 1, true));
-      coreConeGeom.translate(0, -0.5, 0);
-      coreConeGeom.rotateZ(Math.PI * 0.5);
       const plumeCore = new THREE.Mesh(coreConeGeom, this.steamCoreBundle.material);
       plumeGroup.add(plumeOuter, plumeCore);
       plumeGroup.visible = false;
 
-      root.add(flange, barrel, collar, gaugeDial, plumeGroup);
+      root.add(body, gaugeDial, plumeGroup);
       root.visible = false;
       this.setRenderOrderRecursive(root, 6);
       plumeOuter.renderOrder = 15;
@@ -1057,6 +1191,165 @@ export class ShipObjects3D {
 
   private buildStaticBlockingProps(): void {
     const ts = this.map.tileSize;
+    const propGeomCache = new Map<string, THREE.BufferGeometry>();
+
+    const getMergedPropGeom = (prop: ShipProp, pw: number, ph: number): THREE.BufferGeometry => {
+      const w = Math.max(14, pw - 8);
+      const d = Math.max(14, ph - 8);
+      const k = prop.kind;
+      const colorHex = prop.color ? new THREE.Color(prop.color).getHex() : -1;
+      const key = `${k}|${w}|${d}|${k === 'SHIPPING_CONTAINER' ? colorHex : 0}`;
+      const cached = propGeomCache.get(key);
+      if (cached) return cached;
+
+      const parts: MergeGeometryPart[] = [];
+      if (k === 'SHIPPING_CONTAINER') {
+        const bodyHex = colorHex >= 0 ? colorHex : OBJ_COLORS.steelMid;
+        parts.push({ geom: makeBox(w, d, 34), color: bodyHex });
+        const step = 12;
+        for (let x = -w * 0.42; x <= w * 0.42; x += step) {
+          parts.push({
+            geom: makeBox(3.5, d + 1.8, 32),
+            color: OBJ_COLORS.steelDark,
+            position: [x, 0, 1.0],
+          });
+        }
+        for (const sx of [-w * 0.48, w * 0.48]) {
+          for (const sy of [-d * 0.48, d * 0.48]) {
+            parts.push({
+              geom: makeBox(4.5, 4.5, 35.5),
+              color: OBJ_COLORS.steelLight,
+              position: [sx, sy, 0],
+            });
+          }
+        }
+      } else if (k === 'TURBINE') {
+        parts.push(
+          { geom: makeBox(w, d, 6), color: OBJ_COLORS.steelDark },
+          {
+            geom: makeCyl(Math.min(w, d) * 0.34, Math.min(w, d) * 0.34, w * 0.72, 14, true),
+            color: OBJ_COLORS.steelMid,
+            position: [0, 0, 16],
+            rotation: [0, 0, Math.PI * 0.5],
+          },
+          { geom: makeBox(8, d * 0.85, 24), color: OBJ_COLORS.copper, position: [-w * 0.36, 0, 4] },
+          { geom: makeBox(8, d * 0.85, 24), color: OBJ_COLORS.copper, position: [w * 0.36, 0, 4] }
+        );
+      } else if (k === 'BOILER') {
+        parts.push(
+          { geom: makeBox(w * 0.85, d * 0.85, 7), color: OBJ_COLORS.steelDark },
+          {
+            geom: makeCyl(Math.min(w, d) * 0.42, Math.min(w, d) * 0.42, 28, 16),
+            color: OBJ_COLORS.woodDark,
+            position: [0, 0, 6],
+          },
+          { geom: makeBox(10, d * 0.45, 9), color: OBJ_COLORS.amber, position: [0, -d * 0.34, 10] },
+          { geom: makeCyl(6, 6, 12, 12), color: OBJ_COLORS.brass, position: [0, 0, 32] }
+        );
+      } else if (k === 'HELM_CONSOLE') {
+        parts.push(
+          { geom: makeBox(w * 0.75, d * 0.88, 22), color: OBJ_COLORS.steelDark },
+          { geom: makeBox(w * 0.65, d * 0.72, 6), color: OBJ_COLORS.cyan, position: [-2, 0, 21.5] },
+          {
+            geom: makeCyl(7.5, 7.5, 2.2, 14, true),
+            color: OBJ_COLORS.brass,
+            position: [w * 0.35, 0, 20],
+            rotation: [0, 0, Math.PI * 0.5],
+          }
+        );
+      } else if (k === 'CRANE_PEDESTAL') {
+        parts.push(
+          { geom: makeCyl(15, 18, 24, 16), color: OBJ_COLORS.amber },
+          { geom: makeBox(24, 20, 12), color: OBJ_COLORS.steelMid, position: [0, 0, 24] },
+          { geom: makeBox(46, 7.5, 7.5), color: OBJ_COLORS.steelLight, position: [18, 0, 34], rotation: [0, -0.32, 0] }
+        );
+      } else if (k === 'BUNK') {
+        parts.push(
+          { geom: makeBox(w, d, 26), color: OBJ_COLORS.steelDark },
+          { geom: makeBox(w - 4, d - 4, 4), color: OBJ_COLORS.mattress, position: [0, 0, 7] },
+          { geom: makeBox(w - 4, d - 4, 4), color: OBJ_COLORS.mattress, position: [0, 0, 21] },
+          { geom: makeBox(8, d - 8, 2.5), color: OBJ_COLORS.whiteCloth, position: [-w * 0.3, 0, 25] }
+        );
+      } else if (k === 'MED_BED') {
+        parts.push(
+          { geom: makeBox(w, d, 12), color: OBJ_COLORS.steelMid },
+          { geom: makeBox(w - 3, d - 3, 4.5), color: OBJ_COLORS.steelLight, position: [0, 0, 12] },
+          { geom: makeBox(9, 3, 1.0), color: OBJ_COLORS.redPaint, position: [0, 0, 16.5] },
+          { geom: makeBox(3, 9, 1.0), color: OBJ_COLORS.redPaint, position: [0, 0, 16.5] }
+        );
+      } else if (k === 'CHART_TABLE') {
+        parts.push(
+          { geom: makeBox(w - 4, d - 4, 18), color: OBJ_COLORS.woodDark },
+          { geom: makeBox(w, d, 3), color: OBJ_COLORS.wood, position: [0, 0, 18] },
+          { geom: makeBox(w - 8, d - 8, 1), color: OBJ_COLORS.parchment, position: [0, 0, 21] }
+        );
+      } else if (k === 'CAPSTAN') {
+        parts.push(
+          { geom: makeCyl(11, 14, 18, 14), color: OBJ_COLORS.steelMid },
+          { geom: makeCyl(13, 11, 4, 14), color: OBJ_COLORS.steelLight, position: [0, 0, 18] }
+        );
+      } else if (k === 'COMPRESSED_AIR_TANK') {
+        parts.push(
+          { geom: makeBox(w * 0.8, d * 0.8, 4), color: OBJ_COLORS.steelDark },
+          { geom: makeCyl(11, 11, 26, 14), color: OBJ_COLORS.teal, position: [0, 0, 4] },
+          { geom: makeCyl(3.2, 3.2, 5, 10), color: OBJ_COLORS.brass, position: [0, 0, 30] }
+        );
+      } else if (k === 'PUMP_UNIT' || k === 'GENERATOR_SKID' || k === 'SWITCHGEAR') {
+        const h = k === 'SWITCHGEAR' ? 28 : 22;
+        parts.push(
+          { geom: makeBox(w, d, h), color: k === 'GENERATOR_SKID' ? OBJ_COLORS.redDark : OBJ_COLORS.steelDark },
+          {
+            geom: makeBox(w * 0.72, d * 0.72, 6),
+            color: k === 'PUMP_UNIT' ? OBJ_COLORS.teal : OBJ_COLORS.steelMid,
+            position: [0, 0, h],
+          },
+          {
+            geom: makeBox(6, 6, 3),
+            color: k === 'PUMP_UNIT' ? OBJ_COLORS.cyan : OBJ_COLORS.amber,
+            position: [0, 0, h + 6],
+          }
+        );
+      } else if (k === 'VALVE_MANIFOLD') {
+        parts.push(
+          { geom: makeBox(w, d, 14), color: OBJ_COLORS.steelMid },
+          {
+            geom: makeCyl(4.5, 4.5, w * 0.9, 10, true),
+            color: OBJ_COLORS.copper,
+            position: [0, 0, 16],
+            rotation: [0, 0, Math.PI * 0.5],
+          },
+          { geom: makeCyl(7.5, 7.5, 2.5, 12), color: OBJ_COLORS.redPaint, position: [0, 0, 21] }
+        );
+      } else {
+        const isWood = k === 'MESS_TABLE' || k === 'CABIN_WARDROBE';
+        const isBright = k === 'GALLEY_FRIDGE' || k === 'MED_CART';
+        const isRed = k === 'DINING_BOOTH' || k === 'WORKBENCH';
+        const h =
+          k === 'CABIN_WARDROBE' || k === 'GALLEY_FRIDGE'
+            ? 34
+            : k === 'CARGO_RACK'
+              ? 30
+              : k === 'MED_CART'
+                ? 18
+                : 20;
+        const bodyHex = isWood
+          ? OBJ_COLORS.wood
+          : isBright
+            ? OBJ_COLORS.steelLight
+            : isRed
+              ? OBJ_COLORS.redDark
+              : OBJ_COLORS.steelMid;
+        parts.push(
+          { geom: makeBox(w, d, h), color: bodyHex },
+          { geom: makeBox(w + 1.5, d + 1.5, 2.5), color: OBJ_COLORS.steelDark, position: [0, 0, h - 1.5] }
+        );
+      }
+
+      const merged = this.g(mergeGeometries(parts, { vertexColors: true, disposeInputs: true }));
+      propGeomCache.set(key, merged);
+      return merged;
+    };
+
     for (const prop of this.map.props) {
       if (!prop.blocking) continue;
       if (prop.kind === 'SUBMARINE_HULL' || prop.kind === 'FLOODGATE_LEVER') continue;
@@ -1068,15 +1361,14 @@ export class ShipObjects3D {
       const root = new THREE.Group();
       root.position.set(cx, -cy, 0);
 
-      this.populateStaticPropMesh(root, prop, pw, ph);
-      const occluderMeshes: THREE.Mesh[] = [];
+      const propMesh = new THREE.Mesh(
+        getMergedPropGeom(prop, pw, ph),
+        this.matVertexSolid.material
+      );
       const ownerKey = `PROP:${prop.id}`;
-      root.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.userData.occluderOwnerKey = ownerKey;
-          occluderMeshes.push(obj);
-        }
-      });
+      propMesh.userData.occluderOwnerKey = ownerKey;
+      root.add(propMesh);
+
       root.visible = false;
       this.setRenderOrderRecursive(root, 6);
       this.worldScene.add(root);
@@ -1086,187 +1378,8 @@ export class ShipObjects3D {
         cy,
         halfSpan: Math.max(pw, ph) * 0.65 + 24,
         root,
-        occluderMeshes,
+        occluderMeshes: [propMesh],
       });
-    }
-  }
-
-  private populateStaticPropMesh(
-    root: THREE.Group,
-    prop: ShipProp,
-    pw: number,
-    ph: number
-  ): void {
-    const w = Math.max(14, pw - 8);
-    const d = Math.max(14, ph - 8);
-    const k = prop.kind;
-
-    if (k === 'SHIPPING_CONTAINER') {
-      let bodyMat = this.matSteelMid.material;
-      if (prop.color) {
-        const hex = new THREE.Color(prop.color).getHex();
-        let customMat = this.customPropMats.get(hex);
-        if (!customMat) {
-          customMat = createShadedCharacterMaterial({
-            color: hex,
-            roughness: 0.62,
-            metalness: 0.38,
-            shipUniforms: this.shipUniforms,
-          });
-          this.customPropMats.set(hex, customMat);
-          this.sharedMaterials.push(customMat);
-        }
-        bodyMat = customMat.material;
-      }
-      const hull = new THREE.Mesh(this.g(makeBox(w, d, 34)), bodyMat);
-      root.add(hull);
-      const step = 12;
-      for (let x = -w * 0.42; x <= w * 0.42; x += step) {
-        const rib = new THREE.Mesh(this.g(makeBox(3.5, d + 1.8, 32)), this.matSteelDark.material);
-        rib.position.set(x, 0, 1.0);
-        root.add(rib);
-      }
-      for (const sx of [-w * 0.48, w * 0.48]) {
-        for (const sy of [-d * 0.48, d * 0.48]) {
-          const post = new THREE.Mesh(this.g(makeBox(4.5, 4.5, 35.5)), this.matSteelLight.material);
-          post.position.set(sx, sy, 0);
-          root.add(post);
-        }
-      }
-    } else if (k === 'TURBINE') {
-      const skid = new THREE.Mesh(this.g(makeBox(w, d, 6)), this.matSteelDark.material);
-      const drum = new THREE.Mesh(
-        this.g(makeCyl(Math.min(w, d) * 0.34, Math.min(w, d) * 0.34, w * 0.72, 14, true)),
-        this.matSteelMid.material
-      );
-      drum.rotation.z = Math.PI * 0.5;
-      drum.position.set(0, 0, 16);
-      const capL = new THREE.Mesh(this.g(makeBox(8, d * 0.85, 24)), this.matCopper.material);
-      capL.position.set(-w * 0.36, 0, 4);
-      const capR = new THREE.Mesh(this.g(makeBox(8, d * 0.85, 24)), this.matCopper.material);
-      capR.position.set(w * 0.36, 0, 4);
-      root.add(skid, drum, capL, capR);
-    } else if (k === 'BOILER') {
-      const cradle = new THREE.Mesh(this.g(makeBox(w * 0.85, d * 0.85, 7)), this.matSteelDark.material);
-      const shell = new THREE.Mesh(
-        this.g(makeCyl(Math.min(w, d) * 0.42, Math.min(w, d) * 0.42, 28, 16)),
-        this.matWoodDark.material
-      );
-      shell.position.set(0, 0, 6);
-      const firebox = new THREE.Mesh(this.g(makeBox(10, d * 0.45, 9)), this.matAmber.material);
-      firebox.position.set(0, -d * 0.34, 10);
-      const stack = new THREE.Mesh(this.g(makeCyl(6, 6, 12, 12)), this.matBrass.material);
-      stack.position.set(0, 0, 32);
-      root.add(cradle, shell, firebox, stack);
-    } else if (k === 'HELM_CONSOLE') {
-      const consoleBox = new THREE.Mesh(this.g(makeBox(w * 0.75, d * 0.88, 22)), this.matSteelDark.material);
-      const visor = new THREE.Mesh(this.g(makeBox(w * 0.65, d * 0.72, 6)), this.matCyan.material);
-      visor.position.set(-2, 0, 21.5);
-      const wheel = new THREE.Mesh(this.g(makeCyl(7.5, 7.5, 2.2, 14, true)), this.matBrass.material);
-      wheel.rotation.z = Math.PI * 0.5;
-      wheel.position.set(w * 0.35, 0, 20);
-      root.add(consoleBox, visor, wheel);
-    } else if (k === 'CRANE_PEDESTAL') {
-      const ped = new THREE.Mesh(this.g(makeCyl(15, 18, 24, 16)), this.matAmber.material);
-      const turret = new THREE.Mesh(this.g(makeBox(24, 20, 12)), this.matSteelMid.material);
-      turret.position.set(0, 0, 24);
-      const boom = new THREE.Mesh(this.g(makeBox(46, 7.5, 7.5)), this.matSteelLight.material);
-      boom.position.set(18, 0, 34);
-      boom.rotation.y = -0.32;
-      root.add(ped, turret, boom);
-    } else if (k === 'BUNK') {
-      const frame = new THREE.Mesh(this.g(makeBox(w, d, 26)), this.matSteelDark.material);
-      const matt1 = new THREE.Mesh(this.g(makeBox(w - 4, d - 4, 4)), this.matMattress.material);
-      matt1.position.set(0, 0, 7);
-      const matt2 = new THREE.Mesh(this.g(makeBox(w - 4, d - 4, 4)), this.matMattress.material);
-      matt2.position.set(0, 0, 21);
-      const pillow = new THREE.Mesh(this.g(makeBox(8, d - 8, 2.5)), this.matWhiteCloth.material);
-      pillow.position.set(-w * 0.3, 0, 25);
-      root.add(frame, matt1, matt2, pillow);
-    } else if (k === 'MED_BED') {
-      const frame = new THREE.Mesh(this.g(makeBox(w, d, 12)), this.matSteelMid.material);
-      const pad = new THREE.Mesh(this.g(makeBox(w - 3, d - 3, 4.5)), this.matSteelLight.material);
-      pad.position.set(0, 0, 12);
-      const crossH = new THREE.Mesh(this.g(makeBox(9, 3, 1.0)), this.matRedPaint.material);
-      crossH.position.set(0, 0, 16.5);
-      const crossV = new THREE.Mesh(this.g(makeBox(3, 9, 1.0)), this.matRedPaint.material);
-      crossV.position.set(0, 0, 16.5);
-      root.add(frame, pad, crossH, crossV);
-    } else if (k === 'CHART_TABLE') {
-      const base = new THREE.Mesh(this.g(makeBox(w - 4, d - 4, 18)), this.matWoodDark.material);
-      const top = new THREE.Mesh(this.g(makeBox(w, d, 3)), this.matWood.material);
-      top.position.set(0, 0, 18);
-      const map = new THREE.Mesh(this.g(makeBox(w - 8, d - 8, 1)), this.matParchment.material);
-      map.position.set(0, 0, 21);
-      root.add(base, top, map);
-    } else if (k === 'CAPSTAN') {
-      const drum = new THREE.Mesh(this.g(makeCyl(11, 14, 18, 14)), this.matSteelMid.material);
-      const cap = new THREE.Mesh(this.g(makeCyl(13, 11, 4, 14)), this.matSteelLight.material);
-      cap.position.set(0, 0, 18);
-      root.add(drum, cap);
-    } else if (k === 'COMPRESSED_AIR_TANK') {
-      const rack = new THREE.Mesh(this.g(makeBox(w * 0.8, d * 0.8, 4)), this.matSteelDark.material);
-      const cyl = new THREE.Mesh(this.g(makeCyl(11, 11, 26, 14)), this.matTeal.material);
-      cyl.position.set(0, 0, 4);
-      const valve = new THREE.Mesh(this.g(makeCyl(3.2, 3.2, 5, 10)), this.matBrass.material);
-      valve.position.set(0, 0, 30);
-      root.add(rack, cyl, valve);
-    } else if (k === 'PUMP_UNIT' || k === 'GENERATOR_SKID' || k === 'SWITCHGEAR') {
-      const housing = new THREE.Mesh(
-        this.g(makeBox(w, d, k === 'SWITCHGEAR' ? 28 : 22)),
-        k === 'GENERATOR_SKID' ? this.matRedDark.material : this.matSteelDark.material
-      );
-      const cap = new THREE.Mesh(
-        this.g(makeBox(w * 0.72, d * 0.72, 6)),
-        k === 'PUMP_UNIT' ? this.matTeal.material : this.matSteelMid.material
-      );
-      cap.position.set(0, 0, k === 'SWITCHGEAR' ? 28 : 22);
-      const beacon = new THREE.Mesh(
-        this.g(makeBox(6, 6, 3)),
-        k === 'PUMP_UNIT' ? this.matCyan.material : this.matAmber.material
-      );
-      beacon.position.set(0, 0, k === 'SWITCHGEAR' ? 34 : 28);
-      root.add(housing, cap, beacon);
-    } else if (k === 'VALVE_MANIFOLD') {
-      const block = new THREE.Mesh(this.g(makeBox(w, d, 14)), this.matSteelMid.material);
-      const pipe = new THREE.Mesh(
-        this.g(makeCyl(4.5, 4.5, w * 0.9, 10, true)),
-        this.matCopper.material
-      );
-      pipe.rotation.z = Math.PI * 0.5;
-      pipe.position.set(0, 0, 16);
-      const wheel = new THREE.Mesh(this.g(makeCyl(7.5, 7.5, 2.5, 12)), this.matRedPaint.material);
-      wheel.position.set(0, 0, 21);
-      root.add(block, pipe, wheel);
-    } else {
-      // Mess tables, counters, wardrobes, fridges, booths, racks, workbenches, dive racks
-      const isWood = k === 'MESS_TABLE' || k === 'CABIN_WARDROBE';
-      const isBright = k === 'GALLEY_FRIDGE' || k === 'MED_CART';
-      const isRed = k === 'DINING_BOOTH' || k === 'WORKBENCH';
-      const h =
-        k === 'CABIN_WARDROBE' || k === 'GALLEY_FRIDGE'
-          ? 34
-          : k === 'CARGO_RACK'
-            ? 30
-            : k === 'MED_CART'
-              ? 18
-              : 20;
-      const body = new THREE.Mesh(
-        this.g(makeBox(w, d, h)),
-        isWood
-          ? this.matWood.material
-          : isBright
-            ? this.matSteelLight.material
-            : isRed
-              ? this.matRedDark.material
-              : this.matSteelMid.material
-      );
-      const trim = new THREE.Mesh(
-        this.g(makeBox(w + 1.5, d + 1.5, 2.5)),
-        this.matSteelDark.material
-      );
-      trim.position.set(0, 0, h - 1.5);
-      root.add(body, trim);
     }
   }
 
@@ -1481,18 +1594,18 @@ export class ShipObjects3D {
     halfW: number,
     halfH: number,
     timeSec: number,
-    hoveredTarget: RaycastInteractTarget | null
+    hoveredTarget: RaycastInteractTarget | null,
+    viewCull?: ViewCull2D
   ): void {
     if (this.disposed) return;
 
-    const padX = halfW + 120;
-    const padY = halfH + 120;
+    const cull = viewCull ?? createTopDownCull2D(camX, camY, halfW + 120, halfH + 120);
 
     // 1. Containers (Drawers, Toolboxes, Cabinets, Desks)
     for (let i = 0; i < this.containerRigs.length; i++) {
       const rig = this.containerRigs[i];
       const c = rig.container;
-      if (rig.deck !== renderDeck || Math.abs(c.x - camX) > padX || Math.abs(c.y - camY) > padY) {
+      if (rig.deck !== renderDeck || !isSphereInViewCull2D(c.x, c.y, 40, cull)) {
         rig.root.visible = false;
         continue;
       }
@@ -1555,7 +1668,7 @@ export class ShipObjects3D {
     for (let i = 0; i < this.hidingRigs.length; i++) {
       const hr = this.hidingRigs[i];
       const s = hr.spot;
-      if (hr.deck !== renderDeck || Math.abs(s.x - camX) > padX || Math.abs(s.y - camY) > padY) {
+      if (hr.deck !== renderDeck || !isSphereInViewCull2D(s.x, s.y, 44, cull)) {
         hr.root.visible = false;
         continue;
       }
@@ -1593,7 +1706,7 @@ export class ShipObjects3D {
     // 3. Paper Map Stands
     for (let i = 0; i < this.paperMapRigs.length; i++) {
       const pm = this.paperMapRigs[i];
-      if (pm.deck !== renderDeck || Math.abs(pm.stand.x - camX) > padX || Math.abs(pm.stand.y - camY) > padY) {
+      if (pm.deck !== renderDeck || !isSphereInViewCull2D(pm.stand.x, pm.stand.y, 36, cull)) {
         pm.root.visible = false;
         continue;
       }
@@ -1606,7 +1719,7 @@ export class ShipObjects3D {
     const fuseBlinkBright = Math.sin(timeSec * 4.5) > 0;
     for (let i = 0; i < this.fuseRigs.length; i++) {
       const fr = this.fuseRigs[i];
-      if (fr.deck !== renderDeck || Math.abs(fr.socket.x - camX) > padX || Math.abs(fr.socket.y - camY) > padY) {
+      if (fr.deck !== renderDeck || !isSphereInViewCull2D(fr.socket.x, fr.socket.y, 36, cull)) {
         fr.root.visible = false;
         continue;
       }
@@ -1628,7 +1741,7 @@ export class ShipObjects3D {
     // 5. Light Switches
     for (let i = 0; i < this.switchRigs.length; i++) {
       const sr = this.switchRigs[i];
-      if (sr.deck !== renderDeck || Math.abs(sr.sw.x - camX) > padX || Math.abs(sr.sw.y - camY) > padY) {
+      if (sr.deck !== renderDeck || !isSphereInViewCull2D(sr.sw.x, sr.sw.y, 32, cull)) {
         sr.root.visible = false;
         continue;
       }
@@ -1655,7 +1768,7 @@ export class ShipObjects3D {
     for (let i = 0; i < this.steamRigs.length; i++) {
       const spRig = this.steamRigs[i];
       const pipe = spRig.pipe;
-      if (spRig.deck !== renderDeck || Math.abs(pipe.x - camX) > padX + 90 || Math.abs(pipe.y - camY) > padY + 90) {
+      if (spRig.deck !== renderDeck || !isSphereInViewCull2D(pipe.x, pipe.y, 120, cull)) {
         spRig.root.visible = false;
         continue;
       }
@@ -1693,11 +1806,7 @@ export class ShipObjects3D {
     // 7. Static 3D Blocking Ship Furniture
     for (let i = 0; i < this.staticPropVisuals.length; i++) {
       const pv = this.staticPropVisuals[i];
-      if (
-        pv.deck !== renderDeck ||
-        Math.abs(pv.cx - camX) > padX + pv.halfSpan ||
-        Math.abs(pv.cy - camY) > padY + pv.halfSpan
-      ) {
+      if (pv.deck !== renderDeck || !isSphereInViewCull2D(pv.cx, pv.cy, pv.halfSpan, cull)) {
         pv.root.visible = false;
       } else {
         pv.root.visible = true;
@@ -1709,7 +1818,7 @@ export class ShipObjects3D {
     activePickupIds.clear();
     for (const wp of engine.worldPickups) {
       if (wp.deck !== renderDeck) continue;
-      if (Math.abs(wp.x - camX) > padX || Math.abs(wp.y - camY) > padY) continue;
+      if (!isSphereInViewCull2D(wp.x, wp.y, 28, cull)) continue;
       activePickupIds.add(wp.id);
 
       let vis = this.pickupVisuals.get(wp.id);
@@ -1738,6 +1847,7 @@ export class ShipObjects3D {
         const halo = new THREE.Mesh(this.pickupHaloGeom, haloMat.material);
         halo.position.z = 0.8;
         const hitMesh = new THREE.Mesh(this.pickupHitGeom, this.hitProxyMat);
+        hitMesh.layers.set(1);
         hitMesh.userData = {
           pickKind: 'PICKUP',
           targetId: String(wp.id),
@@ -1803,7 +1913,7 @@ export class ShipObjects3D {
       const lTy = Math.floor(dl.y / ts);
       const dlDeck = engine.map.deckGrid[lTy]?.[lTx] ?? 'DECK_2';
       if (dlDeck !== renderDeck) continue;
-      if (Math.abs(dl.x - camX) > padX || Math.abs(dl.y - camY) > padY) continue;
+      if (!isSphereInViewCull2D(dl.x, dl.y, 24, cull)) continue;
       activeDroppedIds.add(dl.id);
 
       let vis = this.droppedLightVisuals.get(dl.id);
@@ -1840,6 +1950,23 @@ export class ShipObjects3D {
         this.droppedLightVisuals.delete(id);
       }
     }
+  }
+
+  public getWarmupMaterials(): Array<{ material: THREE.Material; needsColor: boolean }> {
+    const out: Array<{ material: THREE.Material; needsColor: boolean }> = [
+      ...this.itemLib.getWarmupMaterials(),
+    ];
+    for (const m of this.sharedMaterials) {
+      out.push({
+        material: m.material,
+        needsColor: m === this.matVertexSolid,
+      });
+    }
+    for (const m of this.basicMaterials) {
+      if (m === this.hitProxyMat) continue;
+      out.push({ material: m, needsColor: false });
+    }
+    return out;
   }
 
   public dispose(): void {

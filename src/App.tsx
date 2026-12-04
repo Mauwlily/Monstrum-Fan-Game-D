@@ -6,6 +6,7 @@ import { EscapeJournalModal } from './components/EscapeJournalModal';
 import { GameHud } from './components/GameHud';
 import { EndModal, PauseModal } from './components/GameModals';
 import { PaperMapModal } from './components/PaperMapModal';
+import { ProfilerModal } from './components/ProfilerModal';
 import { TitleMenu } from './components/TitleMenu';
 import { HorrorAudioEngine } from './game/audio';
 import { MonstrumGameEngine } from './game/engine';
@@ -16,6 +17,13 @@ import {
   saveGraphicsSettings,
 } from './game/graphicsSettings';
 import { isTileWalkable } from './game/mapGen';
+import {
+  DEFAULT_PROFILE_DURATION_MS,
+  formatProfilerReportForCopy,
+  ProfilerReport,
+  readJsHeapMb,
+  SessionProfiler,
+} from './game/profiler';
 import { GameRenderer } from './game/renderer';
 import {
   BruteTuningNumbers,
@@ -24,6 +32,7 @@ import {
   DebugOverlayConfig,
   DebugScenarioId,
   DifficultyConfig,
+  GAME_VERSION,
   GameStatus,
   GameViewMode,
   HudSnapshot,
@@ -252,6 +261,10 @@ declare global {
         y: number;
         yawDeg: number;
       } | null;
+      startProfiling: (durationMs?: number) => boolean;
+      stopProfiling: () => ProfilerReport | null;
+      getProfilerReport: () => ProfilerReport | null;
+      getProfilerFormatted: () => string | null;
     };
   }
 }
@@ -283,12 +296,19 @@ export default function App() {
   const [debugOpen, setDebugOpen] = useState(false);
   const [debugTelemetry, setDebugTelemetry] = useState<DebugTelemetry | null>(null);
   const [lastCaptureUrl, setLastCaptureUrl] = useState<string | null>(null);
+  const [profilerRecording, setProfilerRecording] = useState(false);
+  const [profilerRemainingSec, setProfilerRemainingSec] = useState(15);
+  const [profilerReport, setProfilerReport] = useState<ProfilerReport | null>(null);
+  const [profilerModalOpen, setProfilerModalOpen] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<MonstrumGameEngine | null>(null);
   const rendererRef = useRef<GameRenderer | null>(null);
   const audioRef = useRef<HorrorAudioEngine | null>(null);
+  const profilerRef = useRef<SessionProfiler>(new SessionProfiler());
+  const lastProfilerUiTickRef = useRef(0);
+  const profilerModalOpenRef = useRef(false);
   const cachedProbesRef = useRef<ProbeReading[]>([]);
   const probePromiseRef = useRef<Promise<ProbeReading[]> | null>(null);
   const lastProbeTimeRef = useRef(0);
@@ -344,6 +364,7 @@ export default function App() {
       !isFpLive ||
       statusRef.current !== 'PLAYING' ||
       debugOpenRef.current ||
+      profilerModalOpenRef.current ||
       engine.journalOpen ||
       engine.player.openPaperMapDeck !== null ||
       engine.isEnded()
@@ -377,6 +398,70 @@ export default function App() {
       engineRef.current.debugConfig.enabled = debugOpen;
     }
   }, [debugOpen]);
+
+  useEffect(() => {
+    profilerModalOpenRef.current = profilerModalOpen;
+  }, [profilerModalOpen]);
+
+  const stopProfilingSession = useCallback(
+    (stoppedEarly: boolean, openModal = true) => {
+      const report = profilerRef.current.stop(stoppedEarly);
+      setProfilerRecording(false);
+      setProfilerRemainingSec(0);
+      if (report) {
+        setProfilerReport(report);
+        if (openModal) {
+          exitFpPointerLock();
+          profilerModalOpenRef.current = true;
+          setProfilerModalOpen(true);
+        }
+      }
+      return report;
+    },
+    [exitFpPointerLock]
+  );
+
+  const startProfilingSession = useCallback((durationMs = DEFAULT_PROFILE_DURATION_MS): boolean => {
+    const engine = engineRef.current;
+    const renderer = rendererRef.current;
+    if (!engine) return false;
+    const diag = renderer?.getProfilerDiagnostics();
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    profilerModalOpenRef.current = false;
+    setProfilerModalOpen(false);
+    lastProfilerUiTickRef.current = performance.now();
+    profilerRef.current.start(
+      {
+        gameVersion: GAME_VERSION,
+        viewMode: engine.viewMode,
+        seed: engine.map.seed,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        targetPixelW: diag?.targetPixelW ?? window.innerWidth,
+        targetPixelH: diag?.targetPixelH ?? window.innerHeight,
+        backend: diag?.backend ?? 'Initializing',
+        gpuVendor: diag?.gpuVendor ?? '',
+        gpuRenderer: diag?.gpuRenderer ?? '',
+        hardwareConcurrency: navigator.hardwareConcurrency || 0,
+        deviceMemoryGb: typeof nav.deviceMemory === 'number' ? nav.deviceMemory : null,
+        userAgent: navigator.userAgent,
+        graphicsSettings: graphicsSettingsRef.current,
+      },
+      durationMs
+    );
+    setProfilerRecording(true);
+    setProfilerRemainingSec(Math.ceil(durationMs / 1000));
+    return true;
+  }, []);
+
+  const toggleProfilingSession = useCallback(() => {
+    if (profilerRef.current.isRecording()) {
+      stopProfilingSession(true, true);
+    } else {
+      startProfilingSession(DEFAULT_PROFILE_DURATION_MS);
+    }
+  }, [startProfilingSession, stopProfilingSession]);
 
   const getAudio = useCallback(() => {
     if (!audioRef.current) {
@@ -465,15 +550,24 @@ export default function App() {
           },
           onGameOver: (stats) => {
             exitFpPointerLock();
+            if (profilerRef.current.isRecording()) {
+              stopProfilingSession(true, false);
+            }
             setRunStats(stats);
             statusRef.current = 'GAME_OVER';
             setStatus('GAME_OVER');
           },
           onVictory: (stats) => {
             exitFpPointerLock();
+            if (profilerRef.current.isRecording()) {
+              stopProfilingSession(true, false);
+            }
             setRunStats(stats);
             statusRef.current = 'VICTORY_CUTSCENE';
             setStatus('VICTORY_CUTSCENE');
+          },
+          onProfilerAction: (action, detail) => {
+            profilerRef.current.recordGameAction(action, detail);
           },
         },
         Number.isFinite(parsedSeed) ? parsedSeed : undefined,
@@ -934,6 +1028,9 @@ export default function App() {
 
   const returnToTitle = useCallback(() => {
     exitFpPointerLock();
+    profilerRef.current.dispose();
+    setProfilerRecording(false);
+    setProfilerModalOpen(false);
     try {
       audioRef.current?.dispose();
     } catch (err) {
@@ -1029,6 +1126,7 @@ export default function App() {
     })();
 
     let timerId = 0;
+    let prevFrameEndPerf = 0;
     const afterDraw = (fn: () => void) => {
       const gl = canvas.getContext('webgl2') as WebGL2RenderingContext | null;
       const sync = gl ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
@@ -1069,6 +1167,12 @@ export default function App() {
 
       const engine = engineRef.current;
       const renderer = rendererRef.current;
+      const prof = profilerRef.current;
+      const recording = prof.isRecording();
+      const frameCpuStart = recording ? performance.now() : 0;
+      let inputHoverMs = 0;
+      let engineUpdateMs = 0;
+      let debugUiMs = 0;
 
       if (engine && renderer) {
         const w = window.innerWidth;
@@ -1078,6 +1182,7 @@ export default function App() {
             engine.viewMode === 'FIRST_PERSON' &&
             !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
           if (!isFpLive && engine.mouseMoved && renderer.isInitialized()) {
+            const tGroundStart = recording ? performance.now() : 0;
             if (
               renderer.screenToWorldGround(
                 engine.mouseScreenX,
@@ -1092,8 +1197,11 @@ export default function App() {
             } else {
               engine.clearWorldMouse();
             }
+            if (recording) inputHoverMs += performance.now() - tGroundStart;
           }
+          const tEngStart = recording ? performance.now() : 0;
           engine.update(dt, w, h);
+          if (recording) engineUpdateMs = performance.now() - tEngStart;
         }
 
         if (renderer.isInitialized()) {
@@ -1101,6 +1209,7 @@ export default function App() {
             const isFpLive =
               engine.viewMode === 'FIRST_PERSON' &&
               !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+            const tHoverStart = recording ? performance.now() : 0;
             renderer.updatePointerHover(
               engine,
               isFpLive ? w * 0.5 : engine.mouseScreenX,
@@ -1108,9 +1217,11 @@ export default function App() {
               w,
               h
             );
+            if (recording) inputHoverMs += performance.now() - tHoverStart;
           }
           renderer.render(engine, w, h, now / 1000);
           if (debugOpenRef.current) {
+            const tDbgStart = recording ? performance.now() : 0;
             if (now - lastTelemetryTimeRef.current >= 100) {
               lastTelemetryTimeRef.current = now;
               syncDebugTelemetry();
@@ -1118,8 +1229,69 @@ export default function App() {
             if (engine.debugConfig.showBlackProbes && now - lastProbeTimeRef.current >= 500) {
               void refreshProbesAsync();
             }
+            if (recording) debugUiMs = performance.now() - tDbgStart;
           }
         }
+
+        const frameEndPerf = performance.now();
+        const frameWallMs =
+          prevFrameEndPerf > 0
+            ? Math.max(frameEndPerf - frameCpuStart, frameEndPerf - prevFrameEndPerf)
+            : Math.max(16.67, frameEndPerf - frameCpuStart);
+        prevFrameEndPerf = frameEndPerf;
+
+        if (recording && statusRef.current === 'PLAYING') {
+          const rp = renderer.lastFrameProfile;
+          const diag = renderer.getProfilerDiagnostics();
+          prof.updateEnvironmentSize(w, h, diag.targetPixelW, diag.targetPixelH);
+          prof.recordFrame(
+            frameEndPerf,
+            {
+              frameWallMs,
+              totalCpuMs: frameEndPerf - frameCpuStart,
+              inputHoverMs,
+              engineUpdateMs,
+              engineAiMs: engine.lastAiTimeMs,
+              engineHudEmitMs: engine.lastHudEmitTimeMs,
+              hudEmitCount: engine.lastHudEmitCount,
+              renderSetupMs: rp.setupMs,
+              renderPopulateMs: rp.populateMs,
+              renderWorldPassMs: rp.worldPassMs,
+              renderPostBlitMs: rp.postBlitMs,
+              debugUiMs,
+              lightCount: rp.lightCount,
+              particlesCount: engine.particles.length,
+              heapMb: readJsHeapMb(),
+            },
+            {
+              deck: engine.getCurrentDeck(),
+              room: engine.getCurrentRoom(),
+              viewMode: engine.viewMode,
+              flashlightOn: engine.player.flashlightOn,
+              pointerLocked: engine.pointerLocked,
+              isMoving: engine.player.isMoving,
+              isSprinting: engine.player.sprinting,
+              isCrouching: engine.player.crouching,
+              isHiding: engine.player.hidingSpotId !== null,
+              isPeeking:
+                engine.player.peekingDoorId !== null ||
+                engine.player.peekingSpotId !== null ||
+                engine.player.peekingStairId !== null,
+              bruteState: engine.brute.state,
+              bruteDistance: engine.getEffectiveBruteDistance(),
+            }
+          );
+
+          if (prof.shouldAutoStop(frameEndPerf)) {
+            stopProfilingSession(false, true);
+          } else if (frameEndPerf - lastProfilerUiTickRef.current >= 500) {
+            lastProfilerUiTickRef.current = frameEndPerf;
+            const prog = prof.getProgress();
+            setProfilerRemainingSec(Math.ceil(prog.remainingMs / 1000));
+          }
+        }
+      } else {
+        prevFrameEndPerf = performance.now();
       }
 
       if (isSoftwareGl) {
@@ -1139,7 +1311,7 @@ export default function App() {
       window.clearTimeout(timerId);
       window.removeEventListener('resize', syncCanvasCssSize);
     };
-  }, [refreshProbesAsync, status, syncDebugTelemetry]);
+  }, [refreshProbesAsync, status, stopProfilingSession, syncDebugTelemetry]);
 
   // Auto-boot into deterministic debug mode when ?debug=1 is present
   useEffect(() => {
@@ -1719,6 +1891,13 @@ export default function App() {
         return (await rendererRef.current?.capturePngDataUrlAsync()) ?? null;
       },
       teleportRandomSpot: (deckFilter?: ShipDeck | 'ANY') => teleportRandomInDebug(deckFilter),
+      startProfiling: (durationMs?: number) => startProfilingSession(durationMs),
+      stopProfiling: () => stopProfilingSession(true, true),
+      getProfilerReport: () => profilerRef.current.getLastReport(),
+      getProfilerFormatted: () => {
+        const rep = profilerRef.current.getLastReport();
+        return rep ? formatProfilerReportForCopy(rep) : null;
+      },
     };
     return () => {
       delete window.__monstrumDebug;
@@ -1732,6 +1911,8 @@ export default function App() {
     refreshProbesAsync,
     renderImmediateFrame,
     startNewRun,
+    startProfilingSession,
+    stopProfilingSession,
     syncDebugTelemetry,
     teleportRandomInDebug,
     toggleNearestDoorInDebug,
@@ -1749,6 +1930,7 @@ export default function App() {
       }
       if (engine) {
         engine.setPointerLocked(locked);
+        profilerRef.current.recordInputEvent('POINTER_LOCK', locked ? 'LOCKED' : 'UNLOCKED');
         if (!locked) {
           engine.holdingInteract = false;
           fpDragLookRef.current.active = false;
@@ -1766,6 +1948,7 @@ export default function App() {
           isFpLive &&
           statusRef.current === 'PLAYING' &&
           !debugOpenRef.current &&
+          !profilerModalOpenRef.current &&
           !engine.journalOpen &&
           engine.player.openPaperMapDeck === null &&
           !engine.isEnded()
@@ -1787,12 +1970,13 @@ export default function App() {
     const shouldReleaseLock =
       status !== 'PLAYING' ||
       debugOpen ||
+      profilerModalOpen ||
       Boolean(hud?.journalOpen) ||
       hud?.paperMapDeck !== null;
     if (shouldReleaseLock) {
       exitFpPointerLock();
     }
-  }, [status, debugOpen, hud?.journalOpen, hud?.paperMapDeck, exitFpPointerLock]);
+  }, [status, debugOpen, profilerModalOpen, hud?.journalOpen, hud?.paperMapDeck, exitFpPointerLock]);
 
   // Keyboard & mouse handlers
   useEffect(() => {
@@ -1832,6 +2016,21 @@ export default function App() {
         }
       }
 
+      if (e.code === 'Escape' && profilerModalOpenRef.current) {
+        profilerModalOpenRef.current = false;
+        setProfilerModalOpen(false);
+        tryRequestFpPointerLock();
+        return;
+      }
+
+      if (e.code === 'F8' && statusRef.current === 'PLAYING') {
+        e.preventDefault();
+        if (!profilerModalOpenRef.current) {
+          toggleProfilingSession();
+        }
+        return;
+      }
+
       if ((e.code === 'F9' || e.code === 'Backquote') && statusRef.current === 'PLAYING') {
         if (devModeUnlockedRef.current) {
           e.preventDefault();
@@ -1856,7 +2055,7 @@ export default function App() {
       }
 
       const engine = engineRef.current;
-      if (!engine || statusRef.current !== 'PLAYING') return;
+      if (!engine || statusRef.current !== 'PLAYING' || profilerModalOpenRef.current) return;
 
       if (
         ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)
@@ -1864,6 +2063,9 @@ export default function App() {
         e.preventDefault();
       }
 
+      if (!e.repeat) {
+        profilerRef.current.recordInputEvent('KEYDOWN');
+      }
       engine.keys.add(e.code);
 
       if (!e.repeat) {
@@ -1936,6 +2138,7 @@ export default function App() {
       const engine = engineRef.current;
       if (!engine || statusRef.current !== 'PLAYING') return;
       e.preventDefault();
+      profilerRef.current.recordInputEvent('WHEEL');
       engine.adjustZoom(e.deltaY);
     };
 
@@ -1950,11 +2153,12 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('wheel', onWheel);
     };
-  }, [exitFpPointerLock, toggleMute, tryRequestFpPointerLock]);
+  }, [exitFpPointerLock, toggleMute, toggleProfilingSession, tryRequestFpPointerLock]);
 
   useEffect(() => {
     return () => {
       exitFpPointerLock();
+      profilerRef.current.dispose();
       audioRef.current?.dispose();
       rendererRef.current?.dispose();
       rendererRef.current = null;
@@ -1995,7 +2199,9 @@ export default function App() {
         className={`block h-full w-full ${viewMode === 'FIRST_PERSON' ? 'cursor-none' : 'cursor-crosshair'}`}
         onMouseMove={(e) => {
           const engine = engineRef.current;
-          if (!engine || statusRef.current !== 'PLAYING') return;
+          if (!engine || statusRef.current !== 'PLAYING' || profilerModalOpenRef.current) return;
+          const prof = profilerRef.current;
+          const mmStart = prof.isRecording() ? performance.now() : 0;
           if (dragOrbitRef.current.active) {
             const dx = e.clientX - dragOrbitRef.current.lastX;
             const dy = e.clientY - dragOrbitRef.current.lastY;
@@ -2022,65 +2228,67 @@ export default function App() {
               engine.debugConfig.freeCamX -= (dx * cosY + dy * sinY) * zScale;
               engine.debugConfig.freeCamY -= (-dx * sinY + dy * cosY) * zScale;
             }
-            return;
-          }
-          const isFpLive =
-            engine.viewMode === 'FIRST_PERSON' &&
-            !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
-          if (isFpLive) {
-            const sens = Math.max(0.01, graphicsSettingsRef.current.mouseSensitivity || 1);
-            if (document.pointerLockElement === canvasRef.current) {
-              let nextAngle = engine.player.angle + e.movementX * 0.0024 * sens;
-              while (nextAngle > Math.PI) nextAngle -= Math.PI * 2;
-              while (nextAngle < -Math.PI) nextAngle += Math.PI * 2;
-              engine.player.angle = nextAngle;
-              engine.fpPitchDeg = Math.max(
-                -75,
-                Math.min(75, engine.fpPitchDeg - e.movementY * 0.14 * sens)
-              );
-            } else if (fpDragLookRef.current.active) {
-              const dx = e.clientX - fpDragLookRef.current.lastX;
-              const dy = e.clientY - fpDragLookRef.current.lastY;
-              fpDragLookRef.current.lastX = e.clientX;
-              fpDragLookRef.current.lastY = e.clientY;
-              if (
-                Math.abs(e.clientX - fpDragLookRef.current.startX) > 3 ||
-                Math.abs(e.clientY - fpDragLookRef.current.startY) > 3
-              ) {
-                fpDragLookRef.current.moved = true;
+          } else {
+            const isFpLive =
+              engine.viewMode === 'FIRST_PERSON' &&
+              !(engine.debugConfig.enabled && engine.debugConfig.freeCamEnabled);
+            if (isFpLive) {
+              const sens = Math.max(0.01, graphicsSettingsRef.current.mouseSensitivity || 1);
+              if (document.pointerLockElement === canvasRef.current) {
+                let nextAngle = engine.player.angle + e.movementX * 0.0024 * sens;
+                while (nextAngle > Math.PI) nextAngle -= Math.PI * 2;
+                while (nextAngle < -Math.PI) nextAngle += Math.PI * 2;
+                engine.player.angle = nextAngle;
+                engine.fpPitchDeg = Math.max(
+                  -75,
+                  Math.min(75, engine.fpPitchDeg - e.movementY * 0.14 * sens)
+                );
+              } else if (fpDragLookRef.current.active) {
+                const dx = e.clientX - fpDragLookRef.current.lastX;
+                const dy = e.clientY - fpDragLookRef.current.lastY;
+                fpDragLookRef.current.lastX = e.clientX;
+                fpDragLookRef.current.lastY = e.clientY;
+                if (
+                  Math.abs(e.clientX - fpDragLookRef.current.startX) > 3 ||
+                  Math.abs(e.clientY - fpDragLookRef.current.startY) > 3
+                ) {
+                  fpDragLookRef.current.moved = true;
+                }
+                let nextAngle = engine.player.angle + dx * 0.0045 * sens;
+                while (nextAngle > Math.PI) nextAngle -= Math.PI * 2;
+                while (nextAngle < -Math.PI) nextAngle += Math.PI * 2;
+                engine.player.angle = nextAngle;
+                engine.fpPitchDeg = Math.max(
+                  -75,
+                  Math.min(75, engine.fpPitchDeg - dy * 0.25 * sens)
+                );
               }
-              let nextAngle = engine.player.angle + dx * 0.0045 * sens;
-              while (nextAngle > Math.PI) nextAngle -= Math.PI * 2;
-              while (nextAngle < -Math.PI) nextAngle += Math.PI * 2;
-              engine.player.angle = nextAngle;
-              engine.fpPitchDeg = Math.max(
-                -75,
-                Math.min(75, engine.fpPitchDeg - dy * 0.25 * sens)
-              );
+            } else {
+              engine.mouseScreenX = e.clientX;
+              engine.mouseScreenY = e.clientY;
+              engine.mouseMoved = true;
+              const renderer = rendererRef.current;
+              if (
+                renderer?.isInitialized() &&
+                renderer.screenToWorldGround(
+                  e.clientX,
+                  e.clientY,
+                  window.innerWidth,
+                  window.innerHeight,
+                  groundScratchRef.current,
+                  16
+                )
+              ) {
+                engine.setWorldMouse(groundScratchRef.current.x, groundScratchRef.current.y);
+              }
             }
-            return;
           }
-          engine.mouseScreenX = e.clientX;
-          engine.mouseScreenY = e.clientY;
-          engine.mouseMoved = true;
-          const renderer = rendererRef.current;
-          if (
-            renderer?.isInitialized() &&
-            renderer.screenToWorldGround(
-              e.clientX,
-              e.clientY,
-              window.innerWidth,
-              window.innerHeight,
-              groundScratchRef.current,
-              16
-            )
-          ) {
-            engine.setWorldMouse(groundScratchRef.current.x, groundScratchRef.current.y);
-          }
+          if (mmStart > 0) prof.recordMouseMove(performance.now() - mmStart);
         }}
         onMouseDown={(e) => {
           const engine = engineRef.current;
-          if (!engine || statusRef.current !== 'PLAYING') return;
+          if (!engine || statusRef.current !== 'PLAYING' || profilerModalOpenRef.current) return;
+          profilerRef.current.recordInputEvent('MOUSEDOWN');
           const gfx = graphicsSettingsRef.current;
           const debugViewportActive =
             debugOpenRef.current &&
@@ -2177,6 +2385,9 @@ export default function App() {
           muted={muted}
           showDebugButton={devModeUnlocked}
           debugOpen={debugOpen}
+          profilerRecording={profilerRecording}
+          profilerRemainingSec={profilerRemainingSec}
+          hasProfilerReport={profilerReport !== null}
           onToggleMute={toggleMute}
           onToggleDebug={() => {
             const nextOpen = !debugOpenRef.current;
@@ -2186,6 +2397,14 @@ export default function App() {
               setDebugOpen(nextOpen);
             });
             if (!nextOpen) tryRequestFpPointerLock();
+          }}
+          onToggleProfiling={toggleProfilingSession}
+          onOpenProfilerReport={() => {
+            if (profilerReport) {
+              exitFpPointerLock();
+              profilerModalOpenRef.current = true;
+              setProfilerModalOpen(true);
+            }
           }}
           onToggleJournal={() => {
             const opening = !engineRef.current?.journalOpen;
@@ -2197,6 +2416,7 @@ export default function App() {
           }}
           onPause={() => {
             exitFpPointerLock();
+            profilerRef.current.recordInputEvent('PAUSE', 'PAUSE_BTN');
             statusRef.current = 'PAUSED';
             setStatus('PAUSED');
           }}
@@ -2271,6 +2491,34 @@ export default function App() {
           onRefreshProbes={() => {
             renderImmediateFrame();
             void refreshProbesAsync();
+          }}
+          profilerRecording={profilerRecording}
+          profilerRemainingSec={profilerRemainingSec}
+          hasProfilerReport={profilerReport !== null}
+          onToggleProfiling={toggleProfilingSession}
+          onOpenProfilerReport={() => {
+            if (profilerReport) {
+              exitFpPointerLock();
+              profilerModalOpenRef.current = true;
+              setProfilerModalOpen(true);
+            }
+          }}
+        />
+      )}
+
+      {profilerModalOpen && profilerReport && status === 'PLAYING' && (
+        <ProfilerModal
+          report={profilerReport}
+          onClose={() => {
+            profilerModalOpenRef.current = false;
+            setProfilerModalOpen(false);
+            tryRequestFpPointerLock();
+          }}
+          onRecordAgain={() => {
+            profilerModalOpenRef.current = false;
+            setProfilerModalOpen(false);
+            startProfilingSession(DEFAULT_PROFILE_DURATION_MS);
+            tryRequestFpPointerLock();
           }}
         />
       )}
